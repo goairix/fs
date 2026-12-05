@@ -63,6 +63,37 @@ func main() {
     writer.Close()
 }
 ```
+
+### 使用 Redis 保存本地分片上传状态
+
+先安装可选模块。
+
+```sh
+go get github.com/goairix/fs/driver/local/redis@v0.1.0
+```
+
+将已有的 go-redis 客户端传给本地驱动。调用方负责关闭客户端。
+
+```go
+import (
+    "github.com/goairix/fs"
+    "github.com/goairix/fs/driver/local"
+    multipartredis "github.com/goairix/fs/driver/local/redis"
+    "github.com/redis/go-redis/v9"
+)
+
+func localFS(client redis.UniversalClient) (fs.FileSystem, error) {
+    return local.New(local.Config{
+        RootPath:         "./storage",
+        MultipartStorage: multipartredis.New(client, ""),
+    })
+}
+```
+
+空前缀使用 `fs:multipart:`，自定义前缀按原样拼接上传 ID。Redis 中保存无过期时间的 JSON，沿用 `path`、`upload_id`、`parts` 和 `create_time` 字段。沿用原 Redis 数据库和前缀，并确保原分片临时文件仍可访问，即可继续已有上传。
+
+列举状态使用分页 `SCAN`，在 Redis Cluster 中扫描每个主节点。列表跳过已删除或无法读取、解码的单条记录，其余上传仍可见。扫描失败时返回错误。直接调用 `Get` 可获取指定记录的读取或解码错误。
+
 ### MinIO 对象存储
 ```go
 package main
