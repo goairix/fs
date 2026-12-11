@@ -1,0 +1,67 @@
+name: Test
+
+on:
+  push:
+    branches: [main, v2]
+  pull_request:
+
+jobs:
+  root:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify zero third-party dependencies in root module
+        run: |
+          if grep -q '^require' go.mod; then
+            echo "root go.mod must not have any external require"
+            exit 1
+          fi
+      - name: Vet and test root module
+        run: |
+          GOWORK=off go vet ./...
+          GOWORK=off go test -count=1 -race ./...
+
+  drivers:
+    runs-on: ubuntu-latest
+    services:
+      minio:
+        image: minio/minio:latest
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "curl -sf http://localhost:9000/minio/health/live || exit 1"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+        cmd: server /data
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Configure Go workspace for multi-module testing
+        run: |
+          go work init .
+          for mod in driver/*/go.mod; do
+            dir=$(dirname "$mod")
+            go work use "./$dir"
+          done
+          go work edit -replace github.com/goairix/fs/v2@v2.0.0=.
+      - name: Vet and test driver modules
+        env:
+          FS_IT_MINIO: "1"
+          FS_IT_MINIO_ENDPOINT: "http://127.0.0.1:9000"
+          FS_IT_MINIO_ACCESS_KEY: "minioadmin"
+          FS_IT_MINIO_SECRET_KEY: "minioadmin"
+        run: |
+          for mod in driver/*/go.mod; do
+            dir=$(dirname "$mod")
+            echo "=== Testing $dir ==="
+            (cd "$dir" && go vet ./... && go test -count=1 -race ./...)
+          done
