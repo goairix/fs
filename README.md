@@ -2,8 +2,8 @@
 
 [![Go Version](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go)](https://go.dev/)
 [![Go Reference](https://pkg.go.dev/badge/github.com/goairix/fs/v2.svg)](https://pkg.go.dev/github.com/goairix/fs/v2)
-[![CI](https://github.com/goairix/fs/actions/workflows/test.yml/badge.svg?branch=v2)](https://github.com/goairix/fs/actions/workflows/test.yml)
-[![Release](https://img.shields.io/github/v/release/goairix/fs?include_prereleases&sort=semver)](https://github.com/goairix/fs/releases)
+[![CI](https://github.com/goairix/fs/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/goairix/fs/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/goairix/fs?sort=semver)](https://github.com/goairix/fs/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 面向 **Go 1.25+** 的统一文件系统与对象存储抽象库——一套正交接口，透明对接本地磁盘、内存文件系统与主流云对象存储。
@@ -35,8 +35,6 @@
 | `github.com/goairix/fs/driver/alioss/v2` | 阿里云 OSS（V4 签名） | `alibabacloud-oss-go-sdk-v2` | `go get github.com/goairix/fs/driver/alioss/v2` |
 | `github.com/goairix/fs/driver/hwobs/v2` | 华为云 OBS | `huaweicloud-sdk-go-obs` | `go get github.com/goairix/fs/driver/hwobs/v2` |
 | `github.com/goairix/fs/driver/txcos/v2` | 腾讯云 COS | `cos-go-sdk-v5` | `go get github.com/goairix/fs/driver/txcos/v2` |
-
-> 当前 v2 预发布版本（如 `v2.0.0-beta.3`）需在 `go get` 时显式指定版本号，例如：`go get github.com/goairix/fs/v2@v2.0.0-beta.3`。
 
 ---
 
