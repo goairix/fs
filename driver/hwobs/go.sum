@@ -1,5 +1,5 @@
-github.com/goairix/fs/v2 v2.0.0-beta.4 h1:7RkHmWfo8tPxvUJBQp1shBfLBoshZgKHsSCEtCbSCP4=
-github.com/goairix/fs/v2 v2.0.0-beta.4/go.mod h1:n64j8Ycvvyre+UCVBdJgXjlb3RY719Z3jxPkz/a3T2Y=
+github.com/goairix/fs/v2 v2.0.0 h1:SYJEx9ZoCZjYety6/PC5i7IRrwLFegWbCVo0MwQMEhw=
+github.com/goairix/fs/v2 v2.0.0/go.mod h1:n64j8Ycvvyre+UCVBdJgXjlb3RY719Z3jxPkz/a3T2Y=
 github.com/huaweicloud/huaweicloud-sdk-go-obs v3.26.6+incompatible h1:lX3m9hvP5tSnJ8bFg/TdT2BYHj1nSBulealy5VN9mPU=
 github.com/huaweicloud/huaweicloud-sdk-go-obs v3.26.6+incompatible/go.mod h1:l7VUhRbTKCzdOacdT4oWCwATKyvZqUOlOqr0Ous3k4s=
 golang.org/x/net v0.58.0 h1:ynWG7rqYi4ccpTEuPZ2QGWHktVEM9DMCj9yzDE0Q7To=

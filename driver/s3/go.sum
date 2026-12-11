@@ -34,5 +34,5 @@ github.com/aws/aws-sdk-go-v2/service/sts v1.56.1 h1:qPglvwzK4FOvCm8sZGNJboohdZEb
 github.com/aws/aws-sdk-go-v2/service/sts v1.56.1/go.mod h1:4ahSZmLh0i3JnZlNIe8n6JyJTul+3aHLvXvi8MHspVQ=
 github.com/aws/smithy-go v1.29.0 h1:Ab/tU0YZ/n8dgnbV9LOit9rB1HXhL8/yNVt4akZLasc=
 github.com/aws/smithy-go v1.29.0/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
-github.com/goairix/fs/v2 v2.0.0-beta.4 h1:7RkHmWfo8tPxvUJBQp1shBfLBoshZgKHsSCEtCbSCP4=
-github.com/goairix/fs/v2 v2.0.0-beta.4/go.mod h1:n64j8Ycvvyre+UCVBdJgXjlb3RY719Z3jxPkz/a3T2Y=
+github.com/goairix/fs/v2 v2.0.0 h1:SYJEx9ZoCZjYety6/PC5i7IRrwLFegWbCVo0MwQMEhw=
+github.com/goairix/fs/v2 v2.0.0/go.mod h1:n64j8Ycvvyre+UCVBdJgXjlb3RY719Z3jxPkz/a3T2Y=
