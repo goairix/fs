@@ -122,6 +122,13 @@ generate_notes() {
     local range="$TAG"
     if [[ -n "$PREVIOUS_TAG" ]]; then
         range="${PREVIOUS_TAG}..${TAG}"
+    else
+        # 首个 v2.* tag 仅采集 v2 重构以来的提交，排除祖先中已有的 v0.* 历史提交
+        local last_v0=""
+        last_v0="$(git -c versionsort.suffix=- tag --merged "$TAG" -l 'v0.*' --sort=-v:refname | head -n 1 || true)"
+        if [[ -n "$last_v0" ]]; then
+            range="${last_v0}..${TAG}"
+        fi
     fi
 
     local pathspecs=()

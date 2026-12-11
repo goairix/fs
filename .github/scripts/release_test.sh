@@ -68,9 +68,18 @@ init_repo() {
     git -C "$dir" checkout -q -b v2
 }
 
-# 构造标准 v2 多模块测试仓库
+# 构造标准 v2 多模块测试仓库（含祖先 v0.3.14 提交，用于验证首个 v2 tag 不回溯 v0 历史）
 REPO="${TMP_ROOT}/repo"
 init_repo "$REPO"
+
+cat > "${REPO}/go.mod" <<'EOF'
+module github.com/goairix/fs
+
+go 1.24.0
+EOF
+git -C "$REPO" add go.mod
+git -C "$REPO" commit -q -m "fix: legacy v0 commit should not appear in v2 notes"
+git -C "$REPO" tag v0.3.14
 
 cat > "${REPO}/go.mod" <<'EOF'
 module github.com/goairix/fs/v2
@@ -135,6 +144,7 @@ assert_eq "$(get_kv "$out" previous_tag)" "" "v2.0.0 previous_tag empty"
 notes="$(cat "$(get_kv "$out" notes_file)")"
 assert_contains "$notes" "go get github.com/goairix/fs/v2@v2.0.0" "v2.0.0 install cmd"
 assert_not_contains "$notes" "/compare/" "v2.0.0 first tag has no compare link"
+assert_not_contains "$notes" "legacy v0 commit" "v2.0.0 first tag excludes v0 history"
 
 # 2. 根模块 verify（零依赖离线通过）
 if (cd "$REPO" && TAG=v2.0.0 bash "$RELEASE_SH" verify >/dev/null 2>&1); then
