@@ -5,8 +5,8 @@ github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
 github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
-github.com/goairix/fs/v2 v2.0.0-beta.2 h1:Tzndu9ncQ3RGCQR3R3UaUZaS5OA7el0TtumhP0e1Quw=
-github.com/goairix/fs/v2 v2.0.0-beta.2/go.mod h1:n64j8Ycvvyre+UCVBdJgXjlb3RY719Z3jxPkz/a3T2Y=
+github.com/goairix/fs/v2 v2.0.0-beta.3 h1:JoYnw5JQvtVLn4pgh0/8Uea7PrBz5F1mqgXwpGlD8v4=
+github.com/goairix/fs/v2 v2.0.0-beta.3/go.mod h1:n64j8Ycvvyre+UCVBdJgXjlb3RY719Z3jxPkz/a3T2Y=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
 github.com/klauspost/compress v1.19.2 h1:hMRETovs/pu/dVWN7zIT1PGG8t509MwT6bO7XSi26R8=
