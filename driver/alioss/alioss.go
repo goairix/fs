@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
@@ -374,7 +375,7 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 			Path:        logical,
 			Name:        path.Base(logical),
 			Size:        head.ContentLength,
-			ModTime:     oss.ToTime(head.LastModified).UTC(),
+			ModTime:     oss.ToTime(head.LastModified).UTC().Truncate(time.Second),
 			IsDir:       false,
 			ContentType: oss.ToString(head.ContentType),
 			ETag:        strings.Trim(oss.ToString(head.ETag), `"`),
@@ -634,7 +635,7 @@ func (d *Driver) List(ctx context.Context, dir string, opts ...fs.ListOption) (*
 				Path:    logical,
 				Name:    path.Base(logical),
 				Size:    obj.Size,
-				ModTime: oss.ToTime(obj.LastModified).UTC(),
+				ModTime: oss.ToTime(obj.LastModified).UTC().Truncate(time.Second),
 				IsDir:   false,
 				ETag:    strings.Trim(oss.ToString(obj.ETag), `"`),
 				Mode:    0644,

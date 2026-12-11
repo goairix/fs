@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
@@ -416,7 +417,7 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 			Path:        logical,
 			Name:        path.Base(logical),
 			Size:        aws.ToInt64(head.ContentLength),
-			ModTime:     aws.ToTime(head.LastModified).UTC(),
+			ModTime:     aws.ToTime(head.LastModified).UTC().Truncate(time.Second),
 			IsDir:       false,
 			ContentType: aws.ToString(head.ContentType),
 			ETag:        strings.Trim(aws.ToString(head.ETag), `"`),
@@ -685,7 +686,7 @@ func (d *Driver) List(ctx context.Context, dir string, opts ...fs.ListOption) (*
 				Path:    logical,
 				Name:    path.Base(logical),
 				Size:    aws.ToInt64(obj.Size),
-				ModTime: aws.ToTime(obj.LastModified).UTC(),
+				ModTime: aws.ToTime(obj.LastModified).UTC().Truncate(time.Second),
 				IsDir:   false,
 				ETag:    strings.Trim(aws.ToString(obj.ETag), `"`),
 				Mode:    0644,

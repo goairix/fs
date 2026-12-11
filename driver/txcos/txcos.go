@@ -189,7 +189,7 @@ func parseTime(raw string) time.Time {
 	}
 	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, http.TimeFormat, time.RFC1123} {
 		if t, err := time.Parse(layout, raw); err == nil {
-			return t.UTC()
+			return t.UTC().Truncate(time.Second)
 		}
 	}
 	return time.Time{}

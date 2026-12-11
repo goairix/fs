@@ -232,9 +232,14 @@ func (o objectFileInfo) Mode() iofs.FileMode {
 	return 0644
 }
 
-func (o objectFileInfo) ModTime() time.Time { return o.info.ModTime }
-func (o objectFileInfo) IsDir() bool        { return o.info.IsDir }
-func (o objectFileInfo) Sys() any           { return o.info }
+func (o objectFileInfo) ModTime() time.Time {
+	if o.info.ModTime.IsZero() {
+		return time.Time{}
+	}
+	return o.info.ModTime.UTC().Truncate(time.Second)
+}
+func (o objectFileInfo) IsDir() bool { return o.info.IsDir }
+func (o objectFileInfo) Sys() any    { return o.info }
 
 type objectDirEntry struct {
 	info ObjectInfo

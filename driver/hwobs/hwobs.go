@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/goairix/fs/v2"
 	"github.com/huaweicloud/huaweicloud-sdk-go-obs/obs"
@@ -410,7 +411,7 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 			Path:        logical,
 			Name:        path.Base(logical),
 			Size:        head.ContentLength,
-			ModTime:     head.LastModified.UTC(),
+			ModTime:     head.LastModified.UTC().Truncate(time.Second),
 			IsDir:       false,
 			ContentType: head.ContentType,
 			ETag:        strings.Trim(head.ETag, `"`),
@@ -679,7 +680,7 @@ func (d *Driver) List(ctx context.Context, dir string, opts ...fs.ListOption) (*
 				Path:    logical,
 				Name:    path.Base(logical),
 				Size:    obj.Size,
-				ModTime: obj.LastModified.UTC(),
+				ModTime: obj.LastModified.UTC().Truncate(time.Second),
 				IsDir:   false,
 				ETag:    strings.Trim(obj.ETag, `"`),
 				Mode:    0644,

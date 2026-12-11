@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/goairix/fs/v2"
 	"github.com/minio/minio-go/v7"
@@ -352,7 +353,7 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 			Path:        logical,
 			Name:        path.Base(logical),
 			Size:        info.Size,
-			ModTime:     info.LastModified.UTC(),
+			ModTime:     info.LastModified.UTC().Truncate(time.Second),
 			IsDir:       false,
 			ContentType: info.ContentType,
 			ETag:        strings.Trim(info.ETag, `"`),
@@ -646,7 +647,7 @@ func (d *Driver) List(ctx context.Context, dir string, opts ...fs.ListOption) (*
 				Path:    logical,
 				Name:    path.Base(logical),
 				Size:    obj.Size,
-				ModTime: obj.LastModified.UTC(),
+				ModTime: obj.LastModified.UTC().Truncate(time.Second),
 				IsDir:   false,
 				ETag:    strings.Trim(obj.ETag, `"`),
 				Mode:    0644,
