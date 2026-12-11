@@ -33,7 +33,7 @@ jobs:
           go-version-file: go.mod
       - name: Start MinIO container
         run: |
-          docker run -d --name minio -p 9000:9000 \
+          docker run -d --name minio --user root -p 9000:9000 \
             -e MINIO_ROOT_USER=minioadmin \
             -e MINIO_ROOT_PASSWORD=minioadmin \
             alpine/minio:RELEASE.2025-10-15T17-29-55Z server /data
