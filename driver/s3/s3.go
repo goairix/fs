@@ -4,6 +4,8 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/md5" //nolint:gosec // S3 DeleteObjects 协议要求 Content-MD5 完整性校验头
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +25,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/goairix/fs/v2"
 )
 
@@ -493,9 +497,47 @@ func (d *Driver) Delete(ctx context.Context, p string) error {
 	return mapError("delete", p, err)
 }
 
+// withContentMD5Middleware 为自定义 S3 兼容端点（如早期 MinIO、COS、OSS、Ceph、R2 等）上的
+// DeleteObjects 请求注入 Content-MD5 并移除默认 CRC32 灵活校验头。
+// aws-sdk-go-v2 v1.73+ 默认对 DeleteObjects 仅发 x-amz-checksum-crc32 而不发 Content-MD5，
+// 部分 S3 兼容服务端会返回 400 MissingContentMD5。
+func withContentMD5Middleware(stack *middleware.Stack) error {
+	return stack.Finalize.Insert(middleware.FinalizeMiddlewareFunc(
+		"FSContentMD5",
+		func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+			req, ok := in.Request.(*smithyhttp.Request)
+			if !ok {
+				return next.HandleFinalize(ctx, in)
+			}
+			stream := req.GetStream()
+			if stream == nil {
+				return next.HandleFinalize(ctx, in)
+			}
+			body, err := io.ReadAll(stream)
+			if err != nil {
+				return middleware.FinalizeOutput{}, middleware.Metadata{}, err
+			}
+			req, err = req.SetStream(bytes.NewReader(body))
+			if err != nil {
+				return middleware.FinalizeOutput{}, middleware.Metadata{}, err
+			}
+			sum := md5.Sum(body) //nolint:gosec // S3 DeleteObjects 协议要求 Content-MD5 完整性校验头
+			req.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(sum[:]))
+			req.Header.Del("X-Amz-Checksum-Crc32")
+			req.Header.Del("X-Amz-Sdk-Checksum-Algorithm")
+			in.Request = req
+			return next.HandleFinalize(ctx, in)
+		},
+	), "Signing", middleware.Before)
+}
+
 func (d *Driver) deleteKeys(ctx context.Context, op string, keys []string) error {
 	if len(keys) == 0 {
 		return nil
+	}
+	var apiOpts []func(*s3.Options)
+	if d.config.Endpoint != "" {
+		apiOpts = append(apiOpts, s3.WithAPIOptions(withContentMD5Middleware))
 	}
 	var errs []error
 	for start := 0; start < len(keys); start += maxDeleteBatchSize {
@@ -513,7 +555,7 @@ func (d *Driver) deleteKeys(ctx context.Context, op string, keys []string) error
 				Objects: objs,
 				Quiet:   aws.Bool(true),
 			},
-		})
+		}, apiOpts...)
 		if err != nil {
 			return mapError(op, "", err)
 		}

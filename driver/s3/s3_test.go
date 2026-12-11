@@ -3,6 +3,8 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -327,5 +329,43 @@ func TestS3URLSignAndParsePath(t *testing.T) {
 	putURL, err := drv.SignPutURL(ctx, "uploads/a.txt", fs.WithExpires(5*time.Minute), fs.WithContentType("text/plain"))
 	if err != nil || !strings.Contains(putURL, "X-Amz-Signature=") {
 		t.Fatalf("SignPutURL = (%q, %v)", putURL, err)
+	}
+}
+
+func TestS3DeleteBatchSendsContentMD5OnCustomEndpoint(t *testing.T) {
+	var (
+		gotMD5   string
+		gotCRC32 string
+		gotAlgo  string
+		gotBody  []byte
+	)
+	drv, err := New(Config{
+		Region:          "us-east-1",
+		Endpoint:        "https://minio.example.com",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		BucketName:      "b",
+		UsePathStyle:    true,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotMD5 = req.Header.Get("Content-MD5")
+			gotCRC32 = req.Header.Get("X-Amz-Checksum-Crc32")
+			gotAlgo = req.Header.Get("X-Amz-Sdk-Checksum-Algorithm")
+			gotBody, _ = io.ReadAll(req.Body)
+			return xmlResp(req, 200, `<DeleteResult></DeleteResult>`), nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = drv.DeleteBatch(context.Background(), []string{"a.txt", "b.txt"}); err != nil {
+		t.Fatalf("DeleteBatch failed: %v", err)
+	}
+	wantSum := md5.Sum(gotBody)
+	wantMD5 := base64.StdEncoding.EncodeToString(wantSum[:])
+	if gotMD5 != wantMD5 {
+		t.Fatalf("Content-MD5 = %q, want %q", gotMD5, wantMD5)
+	}
+	if gotCRC32 != "" || gotAlgo != "" {
+		t.Fatalf("unexpected CRC32 headers on custom endpoint: crc32=%q algo=%q", gotCRC32, gotAlgo)
 	}
 }
