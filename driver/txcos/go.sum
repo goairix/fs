@@ -2,8 +2,8 @@ github.com/QcloudApi/qcloud_sign_golang v0.0.0-20141224014652-e4130a326409/go.mo
 github.com/clbanning/mxj v1.8.4 h1:HuhwZtbyvyOw+3Z1AowPkU87JkJUSv751ELWaiTpj8I=
 github.com/clbanning/mxj v1.8.4/go.mod h1:BVjHeAH+rl9rs6f+QIpeRl0tfu10SXn1pUSa5PVGJng=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/goairix/fs/v2 v2.0.0-beta.1 h1:bGjUqq7ziRxRKlCPszNYr4BadzmSRvMA/cjygXYEV6M=
-github.com/goairix/fs/v2 v2.0.0-beta.1/go.mod h1:n64j8Ycvvyre+UCVBdJgXjlb3RY719Z3jxPkz/a3T2Y=
+github.com/goairix/fs/v2 v2.0.0-beta.2 h1:Tzndu9ncQ3RGCQR3R3UaUZaS5OA7el0TtumhP0e1Quw=
+github.com/goairix/fs/v2 v2.0.0-beta.2/go.mod h1:n64j8Ycvvyre+UCVBdJgXjlb3RY719Z3jxPkz/a3T2Y=
 github.com/golang-jwt/jwt/v5 v5.2.1/go.mod h1:pqrtFR0X4osieyHYxtmOUWsAWrfe1Q5UVIyoH402zdk=
 github.com/google/go-querystring v1.0.0 h1:Xkwi/a1rcvNg1PPYe5vI8GbeBY/jrVuDX5ASuANWTrk=
 github.com/google/go-querystring v1.0.0/go.mod h1:odCYkC5MyYFN7vkCjXpyrEuKhc/BUO6wN/zVPAxq5ck=
