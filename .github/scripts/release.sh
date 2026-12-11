@@ -290,7 +290,9 @@ cmd_verify() {
         cp "${MODULE_DIR}/go.sum" "${backup_dir}/go.sum"
     fi
 
-    (cd "$MODULE_DIR" && GOWORK=off go mod tidy)
+    # 仅对本仓库刚发布的模块直连 GitHub，避免紧接发布子模块时被 proxy.golang.org 负缓存阻塞；
+    # 所有第三方依赖仍正常走 GOPROXY 与 GOSUMDB 校验。
+    (cd "$MODULE_DIR" && GOWORK=off GONOPROXY="github.com/goairix/fs/*" GONOSUMDB="github.com/goairix/fs/*" go mod tidy)
 
     local tidy_dirty="0"
     if ! cmp -s "${backup_dir}/go.mod" "$gomod"; then
@@ -318,7 +320,7 @@ cmd_verify() {
     fi
 
     # 4. GOWORK=off go vet 与 go test -race
-    (cd "$MODULE_DIR" && GOWORK=off go vet ./... && GOWORK=off go test -count=1 -race ./...)
+    (cd "$MODULE_DIR" && GOWORK=off GONOPROXY="github.com/goairix/fs/*" GONOSUMDB="github.com/goairix/fs/*" go vet ./... && GOWORK=off GONOPROXY="github.com/goairix/fs/*" GONOSUMDB="github.com/goairix/fs/*" go test -count=1 -race ./...)
 }
 
 cmd_publish() {

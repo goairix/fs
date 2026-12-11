@@ -49,16 +49,24 @@ jobs:
       - name: Configure Go workspace for multi-module testing
         run: |
           go work init .
+          fs_ver="$(awk '/github\.com\/goairix\/fs\/v2[[:space:]]+/ { print $NF; exit }' driver/s3/go.mod)"
+          if [ -n "$fs_ver" ]; then
+            go work edit -replace "github.com/goairix/fs/v2@${fs_ver}=."
+          fi
           for mod in driver/*/go.mod; do
             dir=$(dirname "$mod")
             go work use "./$dir"
             name=$(basename "$dir")
-            go work edit -replace "github.com/goairix/fs/driver/${name}/v2@v2.0.0=./$dir"
+            if [ -f examples/go.mod ]; then
+              drv_ver="$(awk -v m="github.com/goairix/fs/driver/${name}/v2" '$1 == m { print $2; exit }' examples/go.mod)"
+              if [ -n "$drv_ver" ]; then
+                go work edit -replace "github.com/goairix/fs/driver/${name}/v2@${drv_ver}=./$dir"
+              fi
+            fi
           done
           if [ -f examples/go.mod ]; then
             go work use ./examples
           fi
-          go work edit -replace github.com/goairix/fs/v2@v2.0.0=.
       - name: Vet and test driver modules
         env:
           FS_IT_MINIO: "1"

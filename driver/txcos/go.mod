@@ -3,7 +3,7 @@ module github.com/goairix/fs/driver/txcos/v2
 go 1.25.0
 
 require (
-	github.com/goairix/fs/v2 v2.0.0
+	github.com/goairix/fs/v2 v2.0.0-beta.1
 	github.com/tencentyun/cos-go-sdk-v5 v0.7.65
 )
 
