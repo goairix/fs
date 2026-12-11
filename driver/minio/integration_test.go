@@ -39,11 +39,12 @@ func TestMinIOIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	runPrefix := fmt.Sprintf("fs-v2-it-%d", time.Now().UnixNano())
 	counter := 0
 	newScoped := func(t *testing.T, sub string) fs.FS {
 		t.Helper()
 		counter++
-		prefix := fmt.Sprintf("case-%d", counter)
+		prefix := fmt.Sprintf("%s/case-%d", runPrefix, counter)
 		if sub != "" {
 			prefix = prefix + "/" + sub
 		}
@@ -66,6 +67,7 @@ func TestMinIOIntegration(t *testing.T) {
 		t,
 		func(t *testing.T) fs.FS { return newScoped(t, "") },
 		fstest.WithMinPartSize(fs.MinPartSize),
+		fstest.WithExactMultipartPrefix(),
 		fstest.WithSubPathCheck(func(t *testing.T, subPath string) fs.FS {
 			return newScoped(t, subPath)
 		}),

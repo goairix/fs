@@ -12,8 +12,9 @@ import (
 type Option func(*config)
 
 type config struct {
-	minPartSize int64
-	subPathFn   func(t *testing.T, subPath string) fs.FS
+	minPartSize          int64
+	subPathFn            func(t *testing.T, subPath string) fs.FS
+	exactMultipartPrefix bool
 }
 
 // WithMinPartSize 设置分片测试使用的最小分片字节数（默认 5 MiB；mock/本地测试可调小）。
@@ -29,6 +30,14 @@ func WithMinPartSize(n int64) Option {
 func WithSubPathCheck(fn func(t *testing.T, subPath string) fs.FS) Option {
 	return func(c *config) {
 		c.subPathFn = fn
+	}
+}
+
+// WithExactMultipartPrefix 指定 ListMultiparts 契约测试使用精确对象路径作为前缀。
+// 适用于不支持目录前缀或跨 Erasure Set 空前缀枚举未完成分片的后端（如多盘/分布式或早期版本 MinIO）。
+func WithExactMultipartPrefix() Option {
+	return func(c *config) {
+		c.exactMultipartPrefix = true
 	}
 }
 

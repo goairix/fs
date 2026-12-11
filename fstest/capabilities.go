@@ -138,7 +138,11 @@ func runSubPathIsolation(t *testing.T, fsys fs.FS, cfg config) {
 			t.Fatalf("InitMultipart scoped: %v", merr)
 		}
 		defer func() { _ = uploader.AbortMultipart(ctx, "reports/large.bin", id) }()
-		list, lerr := uploader.ListMultiparts(ctx, fs.WithPrefix("reports/"))
+		mpPrefix := "reports/"
+		if cfg.exactMultipartPrefix {
+			mpPrefix = "reports/large.bin"
+		}
+		list, lerr := uploader.ListMultiparts(ctx, fs.WithPrefix(mpPrefix))
 		if lerr != nil {
 			t.Fatalf("ListMultiparts scoped: %v", lerr)
 		}
@@ -155,5 +159,4 @@ func runSubPathIsolation(t *testing.T, fsys fs.FS, cfg config) {
 			t.Fatalf("ListMultiparts missing scoped upload %q: %+v", id, list)
 		}
 	}
-	_ = cfg
 }

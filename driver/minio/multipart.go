@@ -113,6 +113,11 @@ func (d *Driver) AbortMultipart(ctx context.Context, p, uploadID string) error {
 	return mapError("abort_multipart", p, d.core.AbortMultipartUpload(ctx, d.config.BucketName, key, uploadID))
 }
 
+// ListMultiparts 列举进行中的分片上传任务。
+//
+// 注意：MinIO 服务端按完整对象路径哈希定位 Erasure Set，设计上不支持目录前缀或跨 Erasure Set
+// 全桶扫描未完成分片；单盘较新版本可通过空前缀内存缓存回退，但多盘/分布式或早期版本 MinIO 仅保证
+// 传入精确对象逻辑路径（如 fs.WithPrefix("dir/file.bin")）可稳定返回结果。
 func (d *Driver) ListMultiparts(ctx context.Context, opts ...fs.MultipartListOption) ([]fs.MultipartUpload, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

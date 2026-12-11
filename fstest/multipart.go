@@ -68,9 +68,15 @@ func runMultipart(t *testing.T, fsys fs.FS, cfg config) {
 	}
 
 	// ListMultiparts with prefix filter
-	uploads, err := uploader.ListMultiparts(ctx, fs.WithPrefix("mp/"))
+	listPrefix := "mp/"
+	abortPrefix := "mp/abort"
+	if cfg.exactMultipartPrefix {
+		listPrefix = "mp/report.bin"
+		abortPrefix = "mp/abort.bin"
+	}
+	uploads, err := uploader.ListMultiparts(ctx, fs.WithPrefix(listPrefix))
 	if err != nil {
-		t.Fatalf("ListMultiparts(mp/): %v", err)
+		t.Fatalf("ListMultiparts(%s): %v", listPrefix, err)
 	}
 	found := false
 	for _, u := range uploads {
@@ -79,7 +85,7 @@ func runMultipart(t *testing.T, fsys fs.FS, cfg config) {
 		}
 	}
 	if !found {
-		t.Fatalf("ListMultiparts(mp/) = %+v, missing uploadID %q with logical path mp/report.bin", uploads, uploadID)
+		t.Fatalf("ListMultiparts(%s) = %+v, missing uploadID %q with logical path mp/report.bin", listPrefix, uploads, uploadID)
 	}
 	none, err := uploader.ListMultiparts(ctx, fs.WithPrefix("other/"))
 	if err != nil {
@@ -129,7 +135,7 @@ func runMultipart(t *testing.T, fsys fs.FS, cfg config) {
 	if err = uploader.AbortMultipart(ctx, "mp/abort.bin", abortID); err != nil {
 		t.Fatalf("AbortMultipart: %v", err)
 	}
-	afterAbort, err := uploader.ListMultiparts(ctx, fs.WithPrefix("mp/abort"))
+	afterAbort, err := uploader.ListMultiparts(ctx, fs.WithPrefix(abortPrefix))
 	if err != nil {
 		t.Fatalf("ListMultiparts after abort: %v", err)
 	}
