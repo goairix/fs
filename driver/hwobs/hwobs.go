@@ -201,10 +201,10 @@ func (driver *obsFs) Open(ctx context.Context, path string, opts ...fs.Option) (
 
 func (driver *obsFs) OpenFile(ctx context.Context, path string, flag int, perm os.FileMode, opts ...fs.Option) (io.ReadWriteCloser, error) {
 	if flag&os.O_RDWR != 0 {
-		return newObsReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), opts...), nil
+		return newObsReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), false, opts...), nil
 	}
 	if flag&os.O_WRONLY != 0 {
-		return newObsReadWriter(ctx, driver.client, driver.config.BucketName, path, opts...), nil
+		return newObsReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), true, opts...), nil
 	}
 	reader, err := driver.Open(ctx, path, opts...)
 	if err != nil {
@@ -296,23 +296,31 @@ func (driver *obsFs) GetMimeType(ctx context.Context, path string, opts ...fs.Op
 }
 
 func (driver *obsFs) SetMetadata(ctx context.Context, path string, metadata map[string]any, opts ...fs.Option) error {
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
+	}
+	fullPath := driver.path(path)
 	input := &obs.CopyObjectInput{}
 	input.Bucket = driver.config.BucketName
-	input.Key = driver.path(path)
+	input.Key = fullPath
 	input.CopySourceBucket = driver.config.BucketName
-	input.CopySourceKey = path + "_tmp"
+	input.CopySourceKey = fullPath
+	input.MetadataDirective = obs.ReplaceMetadata
+	if o.ContentType != "" {
+		input.ContentType = o.ContentType
+	}
+	if o.ContentDisposition != "" {
+		input.ContentDisposition = o.ContentDisposition
+	}
 
-	input.Metadata = make(map[string]string)
+	input.Metadata = make(map[string]string, len(metadata))
 	for k, v := range metadata {
 		input.Metadata[k] = fmt.Sprintf("%v", v)
 	}
 
 	_, err := driver.client.CopyObject(input)
-	if err != nil {
-		return err
-	}
-
-	return driver.Move(ctx, path+"_tmp", path)
+	return err
 }
 
 func (driver *obsFs) GetMetadata(ctx context.Context, path string, opts ...fs.Option) (map[string]any, error) {

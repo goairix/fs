@@ -32,20 +32,52 @@ func NewFileMultipartStorage(storageDir string) (*FileMultipartStorage, error) {
 	return &FileMultipartStorage{storageDir: storageDir}, nil
 }
 
-func (s *FileMultipartStorage) getFilePath(uploadID string) string {
-	return filepath.Join(s.storageDir, uploadID+".json")
+func (s *FileMultipartStorage) getFilePath(uploadID string) (string, error) {
+	if uploadID == "" || strings.ContainsAny(uploadID, `/\`) || strings.Contains(uploadID, "..") {
+		return "", fmt.Errorf("invalid upload ID %q", uploadID)
+	}
+	return filepath.Join(s.storageDir, uploadID+".json"), nil
 }
 
 func (s *FileMultipartStorage) Save(upload *MultipartUpload) error {
+	if upload == nil {
+		return fmt.Errorf("missing multipart upload")
+	}
+	target, err := s.getFilePath(upload.UploadID)
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(*upload)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.getFilePath(upload.UploadID), data, 0644)
+	tmp, err := os.CreateTemp(s.storageDir, ".multipart-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func (s *FileMultipartStorage) Get(uploadID string) (*MultipartUpload, error) {
-	data, err := os.ReadFile(s.getFilePath(uploadID))
+	target, err := s.getFilePath(uploadID)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(target)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("upload ID not found")
@@ -61,7 +93,11 @@ func (s *FileMultipartStorage) Get(uploadID string) (*MultipartUpload, error) {
 }
 
 func (s *FileMultipartStorage) Delete(uploadID string) error {
-	return os.Remove(s.getFilePath(uploadID))
+	target, err := s.getFilePath(uploadID)
+	if err != nil {
+		return err
+	}
+	return os.Remove(target)
 }
 
 func (s *FileMultipartStorage) List() ([]*MultipartUpload, error) {

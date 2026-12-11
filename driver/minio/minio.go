@@ -106,6 +106,9 @@ func (driver *minioFs) RemoveDir(ctx context.Context, path string, opts ...fs.Op
 
 	// 删除目录下的所有对象
 	for object := range driver.client.ListObjects(ctx, driver.config.BucketName, options) {
+		if object.Err != nil {
+			return object.Err
+		}
 		err := driver.client.RemoveObject(ctx, driver.config.BucketName, object.Key, minio.RemoveObjectOptions{})
 		if err != nil {
 			return err
@@ -161,11 +164,11 @@ func (driver *minioFs) Open(ctx context.Context, path string, opts ...fs.Option)
 func (driver *minioFs) OpenFile(ctx context.Context, path string, flag int, _ os.FileMode, opts ...fs.Option) (io.ReadWriteCloser, error) {
 	// MinIO不支持追加模式，这里实现读写功能
 	if flag&os.O_RDWR != 0 {
-		return newMinioReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), opts...), nil
+		return newMinioReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), false, opts...), nil
 	}
 	if flag&os.O_WRONLY != 0 {
-		// 对于只写模式，也返回 ReadWriter，但读取时会返回错误
-		return newMinioReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), opts...), nil
+		// 对于只写模式，返回 ReadWriter，读取时会返回错误
+		return newMinioReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), true, opts...), nil
 	}
 	// 对于只读模式，包装成 ReadWriteCloser
 	reader, err := driver.Open(ctx, path, opts...)
@@ -222,7 +225,7 @@ func (driver *minioFs) GetMimeType(ctx context.Context, path string, opts ...fs.
 		return "", err
 	}
 
-	if stat.ContentType != "" {
+	if stat.ContentType != "" && stat.ContentType != "application/octet-stream" {
 		return stat.ContentType, nil
 	}
 
@@ -236,37 +239,45 @@ func (driver *minioFs) GetMimeType(ctx context.Context, path string, opts ...fs.
 	}()
 
 	buffer := make([]byte, 512)
-	_, err = obj.Read(buffer)
+	n, err := obj.Read(buffer)
 	if err != nil && err != io.EOF {
 		return "", err
 	}
 
-	return http.DetectContentType(buffer), nil
+	return http.DetectContentType(buffer[:n]), nil
 }
 
 func (driver *minioFs) SetMetadata(ctx context.Context, path string, metadata map[string]any, opts ...fs.Option) error {
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
+	}
 	// 将metadata转换为字符串map
-	strMetadata := make(map[string]string)
+	strMetadata := make(map[string]string, len(metadata))
 	for k, v := range metadata {
 		strMetadata[k] = fmt.Sprintf("%v", v)
 	}
+	if o.ContentType != "" {
+		strMetadata["Content-Type"] = o.ContentType
+	}
+	if o.ContentDisposition != "" {
+		strMetadata["Content-Disposition"] = o.ContentDisposition
+	}
 
-	// MinIO中需要通过复制对象来更新元数据
+	fullPath := driver.path(path)
+	// MinIO 支持原位自拷贝替换元数据
 	_, err := driver.client.CopyObject(ctx,
 		minio.CopyDestOptions{
 			Bucket:          driver.config.BucketName,
-			Object:          driver.path(path + "_tmp"),
+			Object:          fullPath,
 			ReplaceMetadata: true,
 			UserMetadata:    strMetadata,
 		},
 		minio.CopySrcOptions{
 			Bucket: driver.config.BucketName,
-			Object: driver.path(path),
+			Object: fullPath,
 		})
-	if err != nil {
-		return err
-	}
-	return driver.Move(ctx, path+"_tmp", path)
+	return err
 }
 
 func (driver *minioFs) GetMetadata(ctx context.Context, path string, opts ...fs.Option) (map[string]any, error) {

@@ -14,18 +14,25 @@ func (driver *minioFs) Uploader() fs.Uploader {
 }
 
 func (driver *minioFs) Upload(ctx context.Context, path string, reader io.Reader, opts ...fs.Option) error {
-	file, err := driver.Create(ctx, path, opts...)
-	if err != nil {
-		return err
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
 	}
-
-	_, err = io.Copy(file, reader)
-	if err != nil {
-		_ = file.Close()
-		return err
+	size := int64(-1)
+	if seeker, ok := reader.(io.Seeker); ok {
+		cur, err := seeker.Seek(0, io.SeekCurrent)
+		if err == nil {
+			end, err := seeker.Seek(0, io.SeekEnd)
+			if err == nil {
+				if _, err = seeker.Seek(cur, io.SeekStart); err == nil {
+					size = end - cur
+				}
+			}
+		}
 	}
-
-	return file.Close()
+	putOpts := buildPutObjectOptions(o.ContentType, o.ContentDisposition, o.Metadata)
+	_, err := driver.client.PutObject(ctx, driver.config.BucketName, driver.path(path), reader, size, putOpts)
+	return err
 }
 
 func (driver *minioFs) InitMultipartUpload(ctx context.Context, path string, opts ...fs.Option) (string, error) {
@@ -34,7 +41,7 @@ func (driver *minioFs) InitMultipartUpload(ctx context.Context, path string, opt
 	for _, opt := range opts {
 		opt(o)
 	}
-	options := buildPutObjectOptions(o.ContentType, o.ContentDisposition, nil)
+	options := buildPutObjectOptions(o.ContentType, o.ContentDisposition, o.Metadata)
 	uploadID, err := driver.core.NewMultipartUpload(ctx, driver.config.BucketName, path, options)
 	if err != nil {
 		return "", err

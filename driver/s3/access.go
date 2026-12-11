@@ -12,6 +12,31 @@ import (
 	"github.com/goairix/fs"
 )
 
+func (driver *s3Fs) endpointURL() string {
+	raw := strings.TrimRight(driver.config.Endpoint, "/")
+	if raw == "" {
+		if driver.config.Region != "" {
+			raw = fmt.Sprintf("s3.%s.amazonaws.com", driver.config.Region)
+		} else {
+			raw = "s3.amazonaws.com"
+		}
+	}
+	scheme := "https"
+	host := raw
+	if strings.Contains(raw, "://") {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			host = u.Host
+			if u.Scheme != "" {
+				scheme = u.Scheme
+			}
+		}
+	}
+	if driver.config.UsePathStyle {
+		return fmt.Sprintf("%s://%s/%s", scheme, host, driver.config.BucketName)
+	}
+	return fmt.Sprintf("%s://%s.%s", scheme, driver.config.BucketName, host)
+}
+
 func (driver *s3Fs) SignFullUrl(ctx context.Context, path string, opts ...fs.Option) (string, error) {
 	path = driver.path(path)
 	o := &fs.Options{}
@@ -19,16 +44,11 @@ func (driver *s3Fs) SignFullUrl(ctx context.Context, path string, opts ...fs.Opt
 		opt(o)
 	}
 
-	var endpoint string
-	if driver.config.UsePathStyle {
-		endpoint = fmt.Sprintf("https://%s/%s", driver.config.Endpoint, driver.config.BucketName)
-	} else {
-		endpoint = fmt.Sprintf("https://%s.%s", driver.config.BucketName, driver.config.Endpoint)
-	}
+	endpoint := driver.endpointURL()
 	cdnDomain := endpoint
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -48,12 +68,13 @@ func (driver *s3Fs) SignFullUrl(ctx context.Context, path string, opts ...fs.Opt
 		return "", err
 	}
 
-	signUrl := strings.ReplaceAll(signResult.URL, "http://", "https://")
+	signUrl := strings.Replace(signResult.URL, "http://", "https://", 1)
 	if useCdnDomain {
-		signUrl = strings.ReplaceAll(signUrl, endpoint, cdnDomain)
+		httpsEndpoint := strings.Replace(endpoint, "http://", "https://", 1)
+		signUrl = strings.Replace(signUrl, httpsEndpoint, cdnDomain, 1)
 	}
 
-	return signUrl, err
+	return signUrl, nil
 }
 
 func (driver *s3Fs) FullUrl(ctx context.Context, path string, opts ...fs.Option) (string, error) {
@@ -63,16 +84,11 @@ func (driver *s3Fs) FullUrl(ctx context.Context, path string, opts ...fs.Option)
 		opt(o)
 	}
 
-	var endpoint string
-	if driver.config.UsePathStyle {
-		endpoint = fmt.Sprintf("https://%s/%s", driver.config.Endpoint, driver.config.BucketName)
-	} else {
-		endpoint = fmt.Sprintf("https://%s.%s", driver.config.BucketName, driver.config.Endpoint)
-	}
+	endpoint := driver.endpointURL()
 	cdnDomain := endpoint
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -94,13 +110,13 @@ func (driver *s3Fs) FullUrl(ctx context.Context, path string, opts ...fs.Option)
 			return "", err
 		}
 
-		fullUrl = strings.ReplaceAll(signResult.URL, "http://", "https://")
+		fullUrl = strings.Replace(signResult.URL, "http://", "https://", 1)
+		if useCdnDomain {
+			httpsEndpoint := strings.Replace(endpoint, "http://", "https://", 1)
+			fullUrl = strings.Replace(fullUrl, httpsEndpoint, cdnDomain, 1)
+		}
 	} else {
 		fullUrl = fmt.Sprintf("%s/%s", cdnDomain, path)
-	}
-
-	if useCdnDomain {
-		fullUrl = strings.ReplaceAll(fullUrl, endpoint, cdnDomain)
 	}
 
 	return fullUrl, nil
@@ -112,11 +128,12 @@ func (driver *s3Fs) RelativePath(ctx context.Context, fullUrl string, opts ...fs
 		return "", err
 	}
 
-	if driver.config.UsePathStyle {
-		var originalPath = strings.TrimPrefix(u.Path, "/")
-		originalPath = strings.ReplaceAll(originalPath, driver.config.BucketName, "")
-		return strings.TrimPrefix(originalPath, "/"), nil
-	} else {
-		return strings.TrimPrefix(u.Path, "/"), nil
+	originalPath := strings.TrimPrefix(u.Path, "/")
+	if driver.config.UsePathStyle && driver.config.BucketName != "" {
+		if originalPath == driver.config.BucketName {
+			return "", nil
+		}
+		originalPath = strings.TrimPrefix(originalPath, driver.config.BucketName+"/")
 	}
+	return originalPath, nil
 }

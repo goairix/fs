@@ -2,9 +2,11 @@ package s3
 
 import (
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/goairix/fs"
@@ -15,18 +17,29 @@ func (driver *s3Fs) Uploader() fs.Uploader {
 }
 
 func (driver *s3Fs) Upload(ctx context.Context, path string, reader io.Reader, opts ...fs.Option) error {
-	file, err := driver.Create(ctx, path, opts...)
-	if err != nil {
-		return err
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
 	}
-
-	_, err = io.Copy(file, reader)
-	if err != nil {
-		_ = file.Close()
-		return err
+	input := buildPutObjectInput(
+		driver.config.BucketName,
+		driver.path(path),
+		reader,
+		o.ContentType,
+		o.ContentDisposition,
+		o.Metadata,
+	)
+	var apiOpts []func(*s3.Options)
+	if _, ok := reader.(io.ReadSeeker); !ok {
+		apiOpts = append(apiOpts,
+			func(o *s3.Options) {
+				o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+			},
+			s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),
+		)
 	}
-
-	return file.Close()
+	_, err := driver.client.PutObject(ctx, input, apiOpts...)
+	return err
 }
 
 func buildCreateMultipartUploadInput(bucket, path string, options *fs.Options) *s3.CreateMultipartUploadInput {
@@ -39,6 +52,12 @@ func buildCreateMultipartUploadInput(bucket, path string, options *fs.Options) *
 	}
 	if options.ContentDisposition != "" {
 		input.ContentDisposition = aws.String(options.ContentDisposition)
+	}
+	if options.Metadata != nil {
+		input.Metadata = make(map[string]string, len(options.Metadata))
+		for key, value := range options.Metadata {
+			input.Metadata[key] = fmt.Sprintf("%v", value)
+		}
 	}
 	return input
 }
@@ -66,7 +85,16 @@ func (driver *s3Fs) UploadPart(ctx context.Context, path string, uploadID string
 		UploadId:   aws.String(uploadID),
 		Body:       data,
 	}
-	output, err := driver.client.UploadPart(ctx, input)
+	var apiOpts []func(*s3.Options)
+	if _, ok := data.(io.ReadSeeker); !ok {
+		apiOpts = append(apiOpts,
+			func(o *s3.Options) {
+				o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+			},
+			s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),
+		)
+	}
+	output, err := driver.client.UploadPart(ctx, input, apiOpts...)
 	if err != nil {
 		return "", err
 	}
@@ -146,17 +174,19 @@ func (driver *s3Fs) ListUploadedParts(ctx context.Context, path string, uploadID
 		UploadId: aws.String(uploadID),
 	}
 
-	result, err := driver.client.ListParts(ctx, input)
-	if err != nil {
-		return nil, err
-	}
-
-	parts := make([]fs.MultipartPart, len(result.Parts))
-	for i, part := range result.Parts {
-		parts[i] = fs.MultipartPart{
-			PartNumber: int(*part.PartNumber),
-			ETag:       *part.ETag,
-			Size:       *part.Size,
+	parts := make([]fs.MultipartPart, 0)
+	paginator := s3.NewListPartsPaginator(driver.client, input)
+	for paginator.HasMorePages() {
+		result, err := paginator.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, part := range result.Parts {
+			parts = append(parts, fs.MultipartPart{
+				PartNumber: int(aws.ToInt32(part.PartNumber)),
+				ETag:       aws.ToString(part.ETag),
+				Size:       aws.ToInt64(part.Size),
+			})
 		}
 	}
 	return parts, nil

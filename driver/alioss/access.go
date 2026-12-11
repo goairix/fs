@@ -11,6 +11,16 @@ import (
 	"github.com/goairix/fs"
 )
 
+func (driver *ossFs) endpointURL() string {
+	host := strings.TrimRight(driver.config.Endpoint, "/")
+	if strings.Contains(host, "://") {
+		if u, err := url.Parse(host); err == nil && u.Host != "" {
+			host = u.Host
+		}
+	}
+	return fmt.Sprintf("https://%s.%s", driver.config.BucketName, host)
+}
+
 func (driver *ossFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Option) (string, error) {
 	path = driver.path(path)
 	o := &fs.Options{}
@@ -18,11 +28,11 @@ func (driver *ossFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Op
 		opt(o)
 	}
 
-	endpoint := fmt.Sprintf("https://%s.%s", driver.config.BucketName, driver.config.Endpoint)
+	endpoint := driver.endpointURL()
 	cdnDomain := endpoint
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -36,13 +46,13 @@ func (driver *ossFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Op
 		return "", err
 	}
 
-	signUrl = strings.ReplaceAll(signUrl, "http://", "https://")
+	signUrl = strings.Replace(signUrl, "http://", "https://", 1)
 
 	if useCdnDomain {
-		signUrl = strings.ReplaceAll(signUrl, endpoint, cdnDomain)
+		signUrl = strings.Replace(signUrl, endpoint, cdnDomain, 1)
 	}
 
-	return signUrl, err
+	return signUrl, nil
 }
 
 func (driver *ossFs) FullUrl(ctx context.Context, path string, opts ...fs.Option) (string, error) {
@@ -52,11 +62,11 @@ func (driver *ossFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 		opt(o)
 	}
 
-	endpoint := fmt.Sprintf("https://%s.%s", driver.config.BucketName, driver.config.Endpoint)
+	endpoint := driver.endpointURL()
 	cdnDomain := endpoint
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -72,13 +82,12 @@ func (driver *ossFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 		if err != nil {
 			return "", err
 		}
-		fullUrl = strings.ReplaceAll(fullUrl, "http://", "https://")
+		fullUrl = strings.Replace(fullUrl, "http://", "https://", 1)
+		if useCdnDomain {
+			fullUrl = strings.Replace(fullUrl, endpoint, cdnDomain, 1)
+		}
 	} else {
 		fullUrl = fmt.Sprintf("%s/%s", cdnDomain, path)
-	}
-
-	if useCdnDomain {
-		fullUrl = strings.ReplaceAll(fullUrl, endpoint, cdnDomain)
 	}
 
 	return fullUrl, nil
@@ -87,7 +96,7 @@ func (driver *ossFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 func (driver *ossFs) RelativePath(ctx context.Context, fullUrl string, opts ...fs.Option) (string, error) {
 	u, err := url.Parse(fullUrl)
 	if err != nil {
-		return "", nil
+		return "", err
 	}
 	return strings.TrimPrefix(u.Path, "/"), nil
 }

@@ -179,10 +179,10 @@ func (driver *ossFs) Open(ctx context.Context, path string, opts ...fs.Option) (
 
 func (driver *ossFs) OpenFile(ctx context.Context, path string, flag int, _ os.FileMode, opts ...fs.Option) (io.ReadWriteCloser, error) {
 	if flag&os.O_RDWR != 0 {
-		return newOssReadWriter(ctx, driver.bucket, driver.path(path), opts...), nil
+		return newOssReadWriter(ctx, driver.bucket, driver.path(path), false, opts...), nil
 	}
 	if flag&os.O_WRONLY != 0 {
-		return newOssReadWriter(ctx, driver.bucket, driver.path(path), opts...), nil
+		return newOssReadWriter(ctx, driver.bucket, driver.path(path), true, opts...), nil
 	}
 	reader, err := driver.Open(ctx, path, opts...)
 	if err != nil {
@@ -231,7 +231,7 @@ func (driver *ossFs) Stat(ctx context.Context, path string, opts ...fs.Option) (
 }
 
 func (driver *ossFs) GetMimeType(ctx context.Context, path string, opts ...fs.Option) (string, error) {
-	header, err := driver.bucket.GetObjectDetailedMeta(path, oss.WithContext(ctx))
+	header, err := driver.bucket.GetObjectDetailedMeta(driver.path(path), oss.WithContext(ctx))
 	if err != nil {
 		return "", err
 	}
@@ -251,29 +251,37 @@ func (driver *ossFs) GetMimeType(ctx context.Context, path string, opts ...fs.Op
 	}()
 
 	buffer := make([]byte, 512)
-	_, err = obj.Read(buffer)
+	n, err := obj.Read(buffer)
 	if err != nil && err != io.EOF {
 		return "", err
 	}
 
-	return http.DetectContentType(buffer), nil
+	return http.DetectContentType(buffer[:n]), nil
 }
 
 func (driver *ossFs) SetMetadata(ctx context.Context, path string, metadata map[string]any, opts ...fs.Option) error {
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
+	}
 	options := []oss.Option{
 		oss.WithContext(ctx),
+		oss.MetadataDirective(oss.MetaReplace),
+	}
+	if o.ContentType != "" {
+		options = append(options, oss.ContentType(o.ContentType))
+	}
+	if o.ContentDisposition != "" {
+		options = append(options, oss.ContentDisposition(o.ContentDisposition))
 	}
 	for k, v := range metadata {
 		options = append(options, oss.Meta(k, fmt.Sprintf("%v", v)))
 	}
 
-	// OSS中需要通过复制对象来更新元数据
-	_, err := driver.bucket.CopyObject(driver.path(path), driver.path(path+"_tmp"), options...)
-	if err != nil {
-		return err
-	}
-
-	return driver.Move(ctx, path+"_tmp", path)
+	fullPath := driver.path(path)
+	// OSS 支持原位自拷贝替换元数据
+	_, err := driver.bucket.CopyObject(fullPath, fullPath, options...)
+	return err
 }
 
 func (driver *ossFs) GetMetadata(ctx context.Context, path string, opts ...fs.Option) (map[string]any, error) {

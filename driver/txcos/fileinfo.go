@@ -30,8 +30,12 @@ func (f *cosFileInfo) Mode() os.FileMode {
 }
 
 func (f *cosFileInfo) ModTime() time.Time {
-	t, _ := time.Parse(time.RFC1123, f.info.LastModified)
-	return t.Local()
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, time.RFC1123, time.RFC1123Z} {
+		if t, err := time.Parse(layout, f.info.LastModified); err == nil {
+			return t.Local()
+		}
+	}
+	return time.Time{}
 }
 
 func (f *cosFileInfo) IsDir() bool {

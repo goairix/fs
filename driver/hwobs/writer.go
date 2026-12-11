@@ -17,6 +17,7 @@ type obsWriter struct {
 	bucket             string
 	path               string
 	buffer             *bytes.Buffer
+	written            bool
 	metadata           fs.Metadata
 	contentType        string
 	contentDisposition string
@@ -54,6 +55,7 @@ func (w *obsWriter) Write(p []byte) (n int, err error) {
 	case <-w.ctx.Done():
 		return 0, w.ctx.Err()
 	default:
+		w.written = true
 		return w.buffer.Write(p)
 	}
 }
@@ -95,16 +97,21 @@ func (w *obsWriter) Close() error {
 // obsReadWriter 实现 io.ReadWriteCloser 接口
 type obsReadWriter struct {
 	*obsWriter
-	reader io.ReadCloser
+	reader    io.ReadCloser
+	writeOnly bool
 }
 
-func newObsReadWriter(ctx context.Context, client *obs.ObsClient, bucket, path string, opts ...fs.Option) *obsReadWriter {
+func newObsReadWriter(ctx context.Context, client *obs.ObsClient, bucket, path string, writeOnly bool, opts ...fs.Option) *obsReadWriter {
 	return &obsReadWriter{
 		obsWriter: newObsWriter(ctx, client, bucket, path, opts...),
+		writeOnly: writeOnly,
 	}
 }
 
 func (rw *obsReadWriter) Read(p []byte) (n int, err error) {
+	if rw.writeOnly {
+		return 0, fmt.Errorf("cannot read from write-only file")
+	}
 	if rw.reader == nil {
 		input := &obs.GetObjectInput{}
 		input.Bucket = rw.bucket
@@ -119,10 +126,16 @@ func (rw *obsReadWriter) Read(p []byte) (n int, err error) {
 }
 
 func (rw *obsReadWriter) Close() error {
+	var readCloseErr error
 	if rw.reader != nil {
-		_ = rw.reader.Close()
+		readCloseErr = rw.reader.Close()
 	}
-	return rw.obsWriter.Close()
+	if rw.writeOnly || rw.written {
+		if err := rw.obsWriter.Close(); err != nil {
+			return err
+		}
+	}
+	return readCloseErr
 }
 
 // obsReadOnlyWrapper 包装只读流为 ReadWriteCloser

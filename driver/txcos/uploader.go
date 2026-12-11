@@ -1,8 +1,13 @@
 package txcos
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/goairix/fs"
@@ -14,18 +19,49 @@ func (driver *cosFs) Uploader() fs.Uploader {
 }
 
 func (driver *cosFs) Upload(ctx context.Context, path string, reader io.Reader, opts ...fs.Option) error {
-	file, err := driver.Create(ctx, path, opts...)
-	if err != nil {
-		return err
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
+	}
+	opt := &cos.ObjectPutOptions{
+		ObjectPutHeaderOptions: buildObjectPutHeaderOptions(o.ContentType, o.ContentDisposition),
+	}
+	if o.Metadata != nil {
+		opt.XCosMetaXXX = &http.Header{}
+		for k, v := range o.Metadata {
+			opt.XCosMetaXXX.Set(fmt.Sprintf("x-cos-meta-%s", k), fmt.Sprintf("%v", v))
+		}
 	}
 
-	_, err = io.Copy(file, reader)
-	if err != nil {
-		_ = file.Close()
-		return err
+	// COS SDK 需要已知长度的 Reader；对 *os.File 等原生类型和 io.Seeker 直接流式传输，
+	// 仅对无法获取长度的普通 io.Reader 回退到内存缓冲。
+	switch r := reader.(type) {
+	case *os.File, *bytes.Reader, *bytes.Buffer, *strings.Reader, *io.LimitedReader:
+	default:
+		if seeker, ok := r.(io.Seeker); ok {
+			cur, err := seeker.Seek(0, io.SeekCurrent)
+			if err == nil {
+				if end, err := seeker.Seek(0, io.SeekEnd); err == nil {
+					if _, err = seeker.Seek(cur, io.SeekStart); err == nil {
+						if size := end - cur; size > 0 {
+							opt.ContentLength = size
+						} else {
+							reader = bytes.NewReader(nil)
+						}
+						break
+					}
+				}
+			}
+		}
+		var buf bytes.Buffer
+		if _, err := io.Copy(&buf, reader); err != nil {
+			return err
+		}
+		reader = bytes.NewReader(buf.Bytes())
 	}
 
-	return file.Close()
+	_, err := driver.client.Object.Put(ctx, driver.path(path), reader, opt)
+	return err
 }
 
 func (driver *cosFs) InitMultipartUpload(ctx context.Context, path string, opts ...fs.Option) (string, error) {
@@ -34,8 +70,15 @@ func (driver *cosFs) InitMultipartUpload(ctx context.Context, path string, opts 
 	for _, opt := range opts {
 		opt(o)
 	}
+	headerOpts := buildObjectPutHeaderOptions(o.ContentType, o.ContentDisposition)
+	if o.Metadata != nil {
+		headerOpts.XCosMetaXXX = &http.Header{}
+		for k, v := range o.Metadata {
+			headerOpts.XCosMetaXXX.Set(fmt.Sprintf("x-cos-meta-%s", k), fmt.Sprintf("%v", v))
+		}
+	}
 	options := &cos.InitiateMultipartUploadOptions{
-		ObjectPutHeaderOptions: buildObjectPutHeaderOptions(o.ContentType, o.ContentDisposition),
+		ObjectPutHeaderOptions: headerOpts,
 	}
 	res, _, err := driver.client.Object.InitiateMultipartUpload(ctx, path, options)
 	if err != nil {
@@ -108,18 +151,22 @@ func (driver *cosFs) ListMultipartUploads(ctx context.Context, opts ...fs.Option
 func (driver *cosFs) ListUploadedParts(ctx context.Context, path string, uploadID string, opts ...fs.Option) ([]fs.MultipartPart, error) {
 	path = driver.path(path)
 	opt := &cos.ObjectListPartsOptions{}
-	v, _, err := driver.client.Object.ListParts(ctx, path, uploadID, opt)
-	if err != nil {
-		return nil, err
-	}
-
-	parts := make([]fs.MultipartPart, len(v.Parts))
-	for i, part := range v.Parts {
-		parts[i] = fs.MultipartPart{
-			PartNumber: part.PartNumber,
-			ETag:       part.ETag,
-			Size:       part.Size,
+	parts := make([]fs.MultipartPart, 0)
+	for {
+		v, _, err := driver.client.Object.ListParts(ctx, path, uploadID, opt)
+		if err != nil {
+			return nil, err
 		}
+		for _, part := range v.Parts {
+			parts = append(parts, fs.MultipartPart{
+				PartNumber: part.PartNumber,
+				ETag:       part.ETag,
+				Size:       part.Size,
+			})
+		}
+		if !v.IsTruncated || v.NextPartNumberMarker == "" || v.NextPartNumberMarker == opt.PartNumberMarker {
+			return parts, nil
+		}
+		opt.PartNumberMarker = v.NextPartNumberMarker
 	}
-	return parts, nil
 }

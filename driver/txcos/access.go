@@ -20,7 +20,7 @@ func (driver *cosFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Op
 	cdnDomain := driver.config.BucketURL
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -34,7 +34,7 @@ func (driver *cosFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Op
 		return "", err
 	}
 
-	signUrl := strings.ReplaceAll(signUrlResult.String(), "http://", "https://")
+	signUrl := strings.Replace(signUrlResult.String(), "http://", "https://", 1)
 	if useCdnDomain {
 		signUrl = strings.ReplaceAll(signUrl, driver.config.BucketURL, cdnDomain)
 	}
@@ -52,7 +52,7 @@ func (driver *cosFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 	cdnDomain := driver.config.BucketURL
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -67,7 +67,7 @@ func (driver *cosFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 		if err != nil {
 			return "", err
 		}
-		fullUrl = strings.ReplaceAll(signUrlResult.String(), "http://", "https://")
+		fullUrl = strings.Replace(signUrlResult.String(), "http://", "https://", 1)
 	} else {
 		fullUrl = fmt.Sprintf("%s/%s", cdnDomain, path)
 	}
@@ -82,7 +82,7 @@ func (driver *cosFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 func (driver *cosFs) RelativePath(ctx context.Context, fullUrl string, opts ...fs.Option) (string, error) {
 	u, err := url.Parse(fullUrl)
 	if err != nil {
-		return "", nil
+		return "", err
 	}
 	return strings.TrimPrefix(u.Path, "/"), nil
 }

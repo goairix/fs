@@ -16,6 +16,7 @@ type cosWriter struct {
 	client             *cos.Client
 	path               string
 	buffer             *bytes.Buffer
+	written            bool
 	metadata           fs.Metadata
 	contentType        string
 	contentDisposition string
@@ -48,7 +49,13 @@ func newCosWriter(ctx context.Context, client *cos.Client, path string, opts ...
 }
 
 func (w *cosWriter) Write(p []byte) (n int, err error) {
-	return w.buffer.Write(p)
+	select {
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
+	default:
+		w.written = true
+		return w.buffer.Write(p)
+	}
 }
 
 func buildObjectPutHeaderOptions(contentType, contentDisposition string) *cos.ObjectPutHeaderOptions {
@@ -75,34 +82,42 @@ func (w *cosWriter) Close() error {
 
 type cosReadWriter struct {
 	*cosWriter
-	reader io.ReadCloser
+	reader    io.ReadCloser
+	writeOnly bool
 }
 
-func newCosReadWriter(ctx context.Context, client *cos.Client, path string, opts ...fs.Option) *cosReadWriter {
+func newCosReadWriter(ctx context.Context, client *cos.Client, path string, writeOnly bool, opts ...fs.Option) *cosReadWriter {
 	return &cosReadWriter{
 		cosWriter: newCosWriter(ctx, client, path, opts...),
+		writeOnly: writeOnly,
 	}
 }
 
 func (rw *cosReadWriter) Read(p []byte) (n int, err error) {
+	if rw.writeOnly {
+		return 0, fmt.Errorf("cannot read from write-only file")
+	}
 	if rw.reader == nil {
 		output, err := rw.client.Object.Get(rw.ctx, rw.path, nil)
 		if err != nil {
 			return 0, err
 		}
-		defer func() {
-			_ = output.Body.Close()
-		}()
 		rw.reader = output.Body
 	}
 	return rw.reader.Read(p)
 }
 
 func (rw *cosReadWriter) Close() error {
+	var readCloseErr error
 	if rw.reader != nil {
-		_ = rw.reader.Close()
+		readCloseErr = rw.reader.Close()
 	}
-	return rw.cosWriter.Close()
+	if rw.writeOnly || rw.written {
+		if err := rw.cosWriter.Close(); err != nil {
+			return err
+		}
+	}
+	return readCloseErr
 }
 
 type cosReadOnlyWrapper struct {

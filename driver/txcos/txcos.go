@@ -144,8 +144,7 @@ func (driver *cosFs) CopyDir(ctx context.Context, src, dst string, opts ...fs.Op
 		}
 		for _, object := range res.Contents {
 			dstKey := dstPrefix + strings.TrimPrefix(object.Key, srcPrefix)
-			sourceURL := strings.ReplaceAll(driver.config.BucketURL, "https://", "") + "/" + object.Key
-			_, _, err = driver.client.Object.Copy(ctx, dstKey, sourceURL, nil)
+			_, _, err = driver.client.Object.Copy(ctx, dstKey, driver.copySource(object.Key), nil)
 			if err != nil {
 				return err
 			}
@@ -187,10 +186,10 @@ func (driver *cosFs) Open(ctx context.Context, path string, opts ...fs.Option) (
 
 func (driver *cosFs) OpenFile(ctx context.Context, path string, flag int, _ os.FileMode, opts ...fs.Option) (io.ReadWriteCloser, error) {
 	if flag&os.O_RDWR != 0 {
-		return newCosReadWriter(ctx, driver.client, driver.path(path), opts...), nil
+		return newCosReadWriter(ctx, driver.client, driver.path(path), false, opts...), nil
 	}
 	if flag&os.O_WRONLY != 0 {
-		return newCosReadWriter(ctx, driver.client, driver.path(path), opts...), nil
+		return newCosReadWriter(ctx, driver.client, driver.path(path), true, opts...), nil
 	}
 	reader, err := driver.Open(ctx, path, opts...)
 	if err != nil {
@@ -208,8 +207,7 @@ func (driver *cosFs) Remove(ctx context.Context, path string, opts ...fs.Option)
 func (driver *cosFs) Copy(ctx context.Context, src, dst string, opts ...fs.Option) error {
 	src = driver.path(src)
 	dst = driver.path(dst)
-	sourceURL := strings.ReplaceAll(driver.config.BucketURL, "https://", "") + "/" + src
-	_, _, err := driver.client.Object.Copy(ctx, dst, sourceURL, nil)
+	_, _, err := driver.client.Object.Copy(ctx, dst, driver.copySource(src), nil)
 	return err
 }
 
@@ -274,10 +272,16 @@ func (driver *cosFs) GetMimeType(ctx context.Context, path string, opts ...fs.Op
 }
 
 func (driver *cosFs) SetMetadata(ctx context.Context, path string, metadata map[string]any, opts ...fs.Option) error {
-	path = driver.path(path)
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
+	}
+	fullPath := driver.path(path)
 	opt := &cos.ObjectCopyOptions{
 		ObjectCopyHeaderOptions: &cos.ObjectCopyHeaderOptions{
 			XCosMetadataDirective: "Replaced",
+			ContentType:           o.ContentType,
+			ContentDisposition:    o.ContentDisposition,
 		},
 	}
 	if metadata != nil {
@@ -287,13 +291,8 @@ func (driver *cosFs) SetMetadata(ctx context.Context, path string, metadata map[
 		}
 	}
 
-	sourceURL := driver.config.BucketURL + "/" + path
-	_, _, err := driver.client.Object.Copy(ctx, path+"_tmp", sourceURL, opt)
-	if err != nil {
-		return err
-	}
-
-	return driver.Move(ctx, path+"_tmp", path)
+	_, _, err := driver.client.Object.Copy(ctx, fullPath, driver.copySource(fullPath), opt)
+	return err
 }
 
 func (driver *cosFs) GetMetadata(ctx context.Context, path string, opts ...fs.Option) (map[string]any, error) {
@@ -357,4 +356,14 @@ func (driver *cosFs) path(path string) string {
 		return strings.Trim(driver.config.SubPath, "/") + "/" + path
 	}
 	return path
+}
+
+func (driver *cosFs) copySource(key string) string {
+	host := strings.TrimRight(driver.config.BucketURL, "/")
+	if u, err := url.Parse(host); err == nil && u.Host != "" {
+		host = u.Host
+	} else {
+		host = strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
+	}
+	return host + "/" + strings.TrimLeft(key, "/")
 }

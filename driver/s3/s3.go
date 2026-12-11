@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -173,7 +174,7 @@ func (driver *s3Fs) CopyDir(ctx context.Context, src, dst string, opts ...fs.Opt
 			_, err = driver.client.CopyObject(ctx, &s3.CopyObjectInput{
 				Bucket:     aws.String(driver.config.BucketName),
 				Key:        aws.String(dstKey),
-				CopySource: aws.String(fmt.Sprintf("%s/%s", driver.config.BucketName, *object.Key)),
+				CopySource: aws.String(driver.copySource(*object.Key)),
 			})
 			if err != nil {
 				return err
@@ -213,10 +214,10 @@ func (driver *s3Fs) Open(ctx context.Context, path string, opts ...fs.Option) (i
 
 func (driver *s3Fs) OpenFile(ctx context.Context, path string, flag int, perm os.FileMode, opts ...fs.Option) (io.ReadWriteCloser, error) {
 	if flag&os.O_RDWR != 0 {
-		return newS3ReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), opts...), nil
+		return newS3ReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), false, opts...), nil
 	}
 	if flag&os.O_WRONLY != 0 {
-		return newS3ReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), opts...), nil
+		return newS3ReadWriter(ctx, driver.client, driver.config.BucketName, driver.path(path), true, opts...), nil
 	}
 	reader, err := driver.Open(ctx, path, opts...)
 	if err != nil {
@@ -240,7 +241,7 @@ func (driver *s3Fs) Copy(ctx context.Context, src, dst string, opts ...fs.Option
 	_, err := driver.client.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket:     aws.String(driver.config.BucketName),
 		Key:        aws.String(dst),
-		CopySource: aws.String(fmt.Sprintf("%s/%s", driver.config.BucketName, src)),
+		CopySource: aws.String(driver.copySource(src)),
 	})
 	return err
 }
@@ -305,23 +306,30 @@ func (driver *s3Fs) GetMimeType(ctx context.Context, path string, opts ...fs.Opt
 }
 
 func (driver *s3Fs) SetMetadata(ctx context.Context, path string, metadata map[string]any, opts ...fs.Option) error {
-	input := &s3.CopyObjectInput{
-		Bucket:     aws.String(driver.config.BucketName),
-		Key:        aws.String(driver.path(path + "_tmp")),
-		CopySource: aws.String(fmt.Sprintf("%s/%s", driver.config.BucketName, path)),
-		Metadata:   make(map[string]string),
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
 	}
-
+	fullPath := driver.path(path)
+	input := &s3.CopyObjectInput{
+		Bucket:            aws.String(driver.config.BucketName),
+		Key:               aws.String(fullPath),
+		CopySource:        aws.String(driver.copySource(fullPath)),
+		MetadataDirective: types.MetadataDirectiveReplace,
+		Metadata:          make(map[string]string, len(metadata)),
+	}
+	if o.ContentType != "" {
+		input.ContentType = aws.String(o.ContentType)
+	}
+	if o.ContentDisposition != "" {
+		input.ContentDisposition = aws.String(o.ContentDisposition)
+	}
 	for k, v := range metadata {
 		input.Metadata[k] = fmt.Sprintf("%v", v)
 	}
 
 	_, err := driver.client.CopyObject(ctx, input)
-	if err != nil {
-		return err
-	}
-
-	return driver.Move(ctx, path+"_tmp", path)
+	return err
 }
 
 func (driver *s3Fs) GetMetadata(ctx context.Context, path string, opts ...fs.Option) (map[string]any, error) {
@@ -386,4 +394,12 @@ func (driver *s3Fs) path(path string) string {
 		return strings.Trim(driver.config.SubPath, "/") + "/" + path
 	}
 	return path
+}
+
+func (driver *s3Fs) copySource(key string) string {
+	segments := strings.Split(key, "/")
+	for i, seg := range segments {
+		segments[i] = url.PathEscape(seg)
+	}
+	return fmt.Sprintf("%s/%s", driver.config.BucketName, strings.Join(segments, "/"))
 }

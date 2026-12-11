@@ -25,6 +25,9 @@ func (f *s3FileInfo) Name() string {
 }
 
 func (f *s3FileInfo) Size() int64 {
+	if f.info.Size == nil {
+		return 0
+	}
 	return *f.info.Size
 }
 

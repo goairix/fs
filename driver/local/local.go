@@ -2,11 +2,13 @@ package local
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/goairix/fs"
 )
@@ -16,6 +18,7 @@ type localFs struct {
 	rootPath         string
 	subPath          string
 	multipartStorage MultipartStorage
+	mu               sync.Mutex
 }
 
 type Config struct {
@@ -25,8 +28,20 @@ type Config struct {
 }
 
 func New(conf Config) (fs.FileSystem, error) {
+	root := filepath.Clean(conf.RootPath)
+	if sub := strings.Trim(conf.SubPath, "/"); sub != "" {
+		base := filepath.Join(root, filepath.FromSlash(sub))
+		rel, err := filepath.Rel(root, base)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("local: subPath %q escapes root directory", conf.SubPath)
+		}
+	}
 	if conf.MultipartStorage == nil {
-		conf.MultipartStorage, _ = NewFileMultipartStorage(filepath.Join(conf.RootPath, ".multipart"))
+		storage, err := NewFileMultipartStorage(filepath.Join(conf.RootPath, ".multipart"))
+		if err != nil {
+			return nil, err
+		}
+		conf.MultipartStorage = storage
 	}
 	return &localFs{
 		rootPath:         conf.RootPath,
@@ -36,7 +51,10 @@ func New(conf Config) (fs.FileSystem, error) {
 }
 
 func (driver *localFs) List(_ context.Context, path string, opts ...fs.Option) ([]fs.FileInfo, error) {
-	fullPath := driver.fullPath(path)
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(fullPath)
 	if err != nil {
 		return nil, err
@@ -54,16 +72,30 @@ func (driver *localFs) List(_ context.Context, path string, opts ...fs.Option) (
 }
 
 func (driver *localFs) MakeDir(_ context.Context, path string, perm os.FileMode, opts ...fs.Option) error {
-	return os.MkdirAll(driver.fullPath(path), perm)
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(fullPath, perm)
 }
 
 func (driver *localFs) RemoveDir(_ context.Context, path string, opts ...fs.Option) error {
-	return os.RemoveAll(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(fullPath)
 }
 
 func (driver *localFs) CopyDir(ctx context.Context, src, dst string, opts ...fs.Option) error {
-	srcPath := driver.fullPath(src)
-	dstPath := driver.fullPath(dst)
+	srcPath, err := driver.resolvePath(src)
+	if err != nil {
+		return err
+	}
+	dstPath, err := driver.resolvePath(dst)
+	if err != nil {
+		return err
+	}
 	return filepath.Walk(srcPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -81,10 +113,14 @@ func (driver *localFs) CopyDir(ctx context.Context, src, dst string, opts ...fs.
 }
 
 func (driver *localFs) MoveDir(ctx context.Context, src, dst string, opts ...fs.Option) error {
+	srcPath, err := driver.resolvePath(src)
+	if err != nil {
+		return err
+	}
 	if err := driver.CopyDir(ctx, src, dst, opts...); err != nil {
 		return err
 	}
-	return os.RemoveAll(driver.fullPath(src))
+	return os.RemoveAll(srcPath)
 }
 
 func (driver *localFs) RenameDir(ctx context.Context, oldPath, newPath string, opts ...fs.Option) error {
@@ -97,7 +133,12 @@ func (driver *localFs) Create(ctx context.Context, path string, opts ...fs.Optio
 		opt(options)
 	}
 
-	file, err := os.Create(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+
+	file, err := os.Create(fullPath)
 	if err != nil {
 		return nil, err
 	}
@@ -114,15 +155,27 @@ func (driver *localFs) Create(ctx context.Context, path string, opts ...fs.Optio
 }
 
 func (driver *localFs) Open(_ context.Context, path string, opts ...fs.Option) (io.ReadCloser, error) {
-	return os.Open(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(fullPath)
 }
 
 func (driver *localFs) OpenFile(_ context.Context, path string, flag int, perm os.FileMode, opts ...fs.Option) (io.ReadWriteCloser, error) {
-	return os.OpenFile(driver.fullPath(path), flag, perm)
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenFile(fullPath, flag, perm)
 }
 
 func (driver *localFs) Remove(_ context.Context, path string, opts ...fs.Option) error {
-	return os.Remove(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return err
+	}
+	return os.Remove(fullPath)
 }
 
 func (driver *localFs) Copy(ctx context.Context, src, dst string, opts ...fs.Option) error {
@@ -147,19 +200,43 @@ func (driver *localFs) Copy(ctx context.Context, src, dst string, opts ...fs.Opt
 }
 
 func (driver *localFs) Move(_ context.Context, src, dst string, opts ...fs.Option) error {
-	return os.Rename(driver.fullPath(src), driver.fullPath(dst))
+	srcPath, err := driver.resolvePath(src)
+	if err != nil {
+		return err
+	}
+	dstPath, err := driver.resolvePath(dst)
+	if err != nil {
+		return err
+	}
+	return os.Rename(srcPath, dstPath)
 }
 
 func (driver *localFs) Rename(_ context.Context, oldPath, newPath string, opts ...fs.Option) error {
-	return os.Rename(driver.fullPath(oldPath), driver.fullPath(newPath))
+	oldFull, err := driver.resolvePath(oldPath)
+	if err != nil {
+		return err
+	}
+	newFull, err := driver.resolvePath(newPath)
+	if err != nil {
+		return err
+	}
+	return os.Rename(oldFull, newFull)
 }
 
 func (driver *localFs) Stat(_ context.Context, path string, opts ...fs.Option) (fs.FileInfo, error) {
-	return os.Stat(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(fullPath)
 }
 
 func (driver *localFs) GetMimeType(_ context.Context, path string, opts ...fs.Option) (string, error) {
-	file, err := os.Open(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return "", err
+	}
+	file, err := os.Open(fullPath)
 	if err != nil {
 		return "", err
 	}
@@ -169,20 +246,24 @@ func (driver *localFs) GetMimeType(_ context.Context, path string, opts ...fs.Op
 
 	// 读取文件前512字节用于检测文件类型
 	buffer := make([]byte, 512)
-	_, err = file.Read(buffer)
+	n, err := file.Read(buffer)
 	if err != nil && err != io.EOF {
 		return "", err
 	}
 
 	// 使用 http.DetectContentType 检测 MIME 类型
-	return http.DetectContentType(buffer), nil
+	return http.DetectContentType(buffer[:n]), nil
 }
 
 func (driver *localFs) SetMetadata(_ context.Context, path string, metadata map[string]any, opts ...fs.Option) error {
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return err
+	}
 	// 本地文件系统只支持修改文件权限和时间戳
 	if mode, ok := metadata["mode"]; ok {
 		if m, ok := mode.(os.FileMode); ok {
-			if err := os.Chmod(driver.fullPath(path), m); err != nil {
+			if err := os.Chmod(fullPath, m); err != nil {
 				return err
 			}
 		}
@@ -191,7 +272,11 @@ func (driver *localFs) SetMetadata(_ context.Context, path string, metadata map[
 }
 
 func (driver *localFs) GetMetadata(_ context.Context, path string, opts ...fs.Option) (map[string]any, error) {
-	info, err := os.Stat(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(fullPath)
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +291,11 @@ func (driver *localFs) GetMetadata(_ context.Context, path string, opts ...fs.Op
 }
 
 func (driver *localFs) Exists(_ context.Context, path string, opts ...fs.Option) (bool, error) {
-	_, err := os.Stat(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return false, err
+	}
+	_, err = os.Stat(fullPath)
 	if err == nil {
 		return true, nil
 	}
@@ -217,7 +306,11 @@ func (driver *localFs) Exists(_ context.Context, path string, opts ...fs.Option)
 }
 
 func (driver *localFs) IsDir(_ context.Context, path string, opts ...fs.Option) (bool, error) {
-	info, err := os.Stat(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(fullPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -228,7 +321,11 @@ func (driver *localFs) IsDir(_ context.Context, path string, opts ...fs.Option) 
 }
 
 func (driver *localFs) IsFile(_ context.Context, path string, opts ...fs.Option) (bool, error) {
-	info, err := os.Stat(driver.fullPath(path))
+	fullPath, err := driver.resolvePath(path)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(fullPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -238,14 +335,30 @@ func (driver *localFs) IsFile(_ context.Context, path string, opts ...fs.Option)
 	return !info.IsDir(), nil
 }
 
-// fullPath 获取完整路径
-func (driver *localFs) fullPath(path string, opts ...fs.Option) string {
-	return filepath.Join(driver.rootPath, driver.path(path))
+// basePath 返回当前驱动允许访问的根目录（包含 SubPath）
+func (driver *localFs) basePath() string {
+	base := filepath.Clean(driver.rootPath)
+	if sub := strings.Trim(driver.subPath, "/"); sub != "" {
+		base = filepath.Join(base, filepath.FromSlash(sub))
+	}
+	return base
+}
+
+// resolvePath 解析并校验目标路径，防止路径穿越逃逸出根目录
+func (driver *localFs) resolvePath(path string) (string, error) {
+	base := driver.basePath()
+	cleaned := filepath.FromSlash(strings.TrimLeft(path, "/"))
+	target := filepath.Join(base, cleaned)
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("local: path %q escapes root directory", path)
+	}
+	return target, nil
 }
 
 func (driver *localFs) path(path string) string {
 	if driver.subPath != "" {
-		return strings.Trim(driver.subPath, "/") + "/" + path
+		return strings.Trim(driver.subPath, "/") + "/" + strings.TrimLeft(path, "/")
 	}
-	return path
+	return strings.TrimLeft(path, "/")
 }

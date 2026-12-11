@@ -17,6 +17,7 @@ type minioWriter struct {
 	bucket             string
 	path               string
 	buffer             *bytes.Buffer
+	written            bool
 	metadata           fs.Metadata
 	contentType        string
 	contentDisposition string
@@ -54,6 +55,7 @@ func (w *minioWriter) Write(p []byte) (n int, err error) {
 	case <-w.ctx.Done():
 		return 0, w.ctx.Err()
 	default:
+		w.written = true
 		return w.buffer.Write(p)
 	}
 }
@@ -94,16 +96,21 @@ func (w *minioWriter) Close() error {
 // minioReadWriter 实现 io.ReadWriteCloser 接口
 type minioReadWriter struct {
 	*minioWriter
-	reader io.ReadCloser
+	reader    io.ReadCloser
+	writeOnly bool
 }
 
-func newMinioReadWriter(ctx context.Context, client *minio.Client, bucket, path string, opts ...fs.Option) *minioReadWriter {
+func newMinioReadWriter(ctx context.Context, client *minio.Client, bucket, path string, writeOnly bool, opts ...fs.Option) *minioReadWriter {
 	return &minioReadWriter{
 		minioWriter: newMinioWriter(ctx, client, bucket, path, opts...),
+		writeOnly:   writeOnly,
 	}
 }
 
 func (rw *minioReadWriter) Read(p []byte) (n int, err error) {
+	if rw.writeOnly {
+		return 0, fmt.Errorf("cannot read from write-only file")
+	}
 	if rw.reader == nil {
 		var err error
 		rw.reader, err = rw.client.GetObject(
@@ -120,10 +127,16 @@ func (rw *minioReadWriter) Read(p []byte) (n int, err error) {
 }
 
 func (rw *minioReadWriter) Close() error {
+	var readCloseErr error
 	if rw.reader != nil {
-		_ = rw.reader.Close()
+		readCloseErr = rw.reader.Close()
 	}
-	return rw.minioWriter.Close()
+	if rw.writeOnly || rw.written {
+		if err := rw.minioWriter.Close(); err != nil {
+			return err
+		}
+	}
+	return readCloseErr
 }
 
 // minioReadOnlyWrapper 包装只读流为 ReadWriteCloser

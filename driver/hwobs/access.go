@@ -11,6 +11,16 @@ import (
 	"github.com/huaweicloud/huaweicloud-sdk-go-obs/obs"
 )
 
+func (driver *obsFs) endpointURL() string {
+	host := strings.TrimRight(driver.config.Endpoint, "/")
+	if strings.Contains(host, "://") {
+		if u, err := url.Parse(host); err == nil && u.Host != "" {
+			host = u.Host
+		}
+	}
+	return fmt.Sprintf("https://%s.%s", driver.config.BucketName, host)
+}
+
 func (driver *obsFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Option) (string, error) {
 	path = driver.path(path)
 	o := &fs.Options{}
@@ -18,11 +28,11 @@ func (driver *obsFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Op
 		opt(o)
 	}
 
-	endpoint := fmt.Sprintf("https://%s.%s", driver.config.BucketName, driver.config.Endpoint)
+	endpoint := driver.endpointURL()
 	cdnDomain := endpoint
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -42,12 +52,12 @@ func (driver *obsFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Op
 		return "", err
 	}
 
-	signUrl := strings.ReplaceAll(strings.ReplaceAll(output.SignedUrl, "http://", "https://"), ":443", "")
+	signUrl := strings.ReplaceAll(strings.Replace(output.SignedUrl, "http://", "https://", 1), ":443", "")
 	if useCdnDomain {
-		signUrl = strings.ReplaceAll(signUrl, endpoint, cdnDomain)
+		signUrl = strings.Replace(signUrl, endpoint, cdnDomain, 1)
 	}
 
-	return signUrl, err
+	return signUrl, nil
 }
 
 func (driver *obsFs) FullUrl(ctx context.Context, path string, opts ...fs.Option) (string, error) {
@@ -57,11 +67,11 @@ func (driver *obsFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 		opt(o)
 	}
 
-	endpoint := fmt.Sprintf("https://%s.%s", driver.config.BucketName, driver.config.Endpoint)
+	endpoint := driver.endpointURL()
 	cdnDomain := endpoint
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -82,13 +92,12 @@ func (driver *obsFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 		if err != nil {
 			return "", err
 		}
-		fullUrl = strings.ReplaceAll(strings.ReplaceAll(output.SignedUrl, "http://", "https://"), ":443", "")
+		fullUrl = strings.ReplaceAll(strings.Replace(output.SignedUrl, "http://", "https://", 1), ":443", "")
+		if useCdnDomain {
+			fullUrl = strings.Replace(fullUrl, endpoint, cdnDomain, 1)
+		}
 	} else {
 		fullUrl = fmt.Sprintf("%s/%s", cdnDomain, path)
-	}
-
-	if useCdnDomain {
-		fullUrl = strings.ReplaceAll(fullUrl, endpoint, cdnDomain)
 	}
 
 	return fullUrl, nil
@@ -97,7 +106,7 @@ func (driver *obsFs) FullUrl(ctx context.Context, path string, opts ...fs.Option
 func (driver *obsFs) RelativePath(ctx context.Context, fullUrl string, opts ...fs.Option) (string, error) {
 	u, err := url.Parse(fullUrl)
 	if err != nil {
-		return "", nil
+		return "", err
 	}
 	return strings.TrimPrefix(u.Path, "/"), nil
 }

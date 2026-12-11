@@ -17,6 +17,7 @@ type s3Writer struct {
 	bucket             string
 	path               string
 	buffer             *bytes.Buffer
+	written            bool
 	metadata           fs.Metadata
 	contentType        string
 	contentDisposition string
@@ -50,7 +51,13 @@ func newS3Writer(ctx context.Context, client *s3.Client, bucket, path string, op
 }
 
 func (w *s3Writer) Write(p []byte) (n int, err error) {
-	return w.buffer.Write(p)
+	select {
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
+	default:
+		w.written = true
+		return w.buffer.Write(p)
+	}
 }
 
 func buildPutObjectInput(bucket, path string, body io.Reader, contentType, contentDisposition string, metadata fs.Metadata) *s3.PutObjectInput {
@@ -90,16 +97,21 @@ func (w *s3Writer) Close() error {
 
 type s3ReadWriter struct {
 	*s3Writer
-	reader io.ReadCloser
+	reader    io.ReadCloser
+	writeOnly bool
 }
 
-func newS3ReadWriter(ctx context.Context, client *s3.Client, bucket, path string, opts ...fs.Option) *s3ReadWriter {
+func newS3ReadWriter(ctx context.Context, client *s3.Client, bucket, path string, writeOnly bool, opts ...fs.Option) *s3ReadWriter {
 	return &s3ReadWriter{
-		s3Writer: newS3Writer(ctx, client, bucket, path, opts...),
+		s3Writer:  newS3Writer(ctx, client, bucket, path, opts...),
+		writeOnly: writeOnly,
 	}
 }
 
 func (rw *s3ReadWriter) Read(p []byte) (n int, err error) {
+	if rw.writeOnly {
+		return 0, fmt.Errorf("cannot read from write-only file")
+	}
 	if rw.reader == nil {
 		output, err := rw.client.GetObject(rw.ctx, &s3.GetObjectInput{
 			Bucket: aws.String(rw.bucket),
@@ -114,10 +126,16 @@ func (rw *s3ReadWriter) Read(p []byte) (n int, err error) {
 }
 
 func (rw *s3ReadWriter) Close() error {
+	var readCloseErr error
 	if rw.reader != nil {
-		_ = rw.reader.Close()
+		readCloseErr = rw.reader.Close()
 	}
-	return rw.s3Writer.Close()
+	if rw.writeOnly || rw.written {
+		if err := rw.s3Writer.Close(); err != nil {
+			return err
+		}
+	}
+	return readCloseErr
 }
 
 type s3ReadOnlyWrapper struct {

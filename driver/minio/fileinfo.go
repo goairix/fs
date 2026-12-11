@@ -2,6 +2,7 @@ package minio
 
 import (
 	"os"
+	"strings"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -33,7 +34,7 @@ func (f *minioFileInfo) ModTime() time.Time {
 }
 
 func (f *minioFileInfo) IsDir() bool {
-	return f.info.Key[len(f.info.Key)-1] == '/'
+	return strings.HasSuffix(f.info.Key, "/")
 }
 
 func (f *minioFileInfo) Sys() interface{} {

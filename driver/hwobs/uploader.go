@@ -2,6 +2,7 @@ package hwobs
 
 import (
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/goairix/fs"
@@ -13,18 +14,23 @@ func (driver *obsFs) Uploader() fs.Uploader {
 }
 
 func (driver *obsFs) Upload(ctx context.Context, path string, reader io.Reader, opts ...fs.Option) error {
-	file, err := driver.Create(ctx, path, opts...)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	_, err = io.Copy(file, reader)
-	if err != nil {
-		_ = file.Close()
-		return err
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
 	}
-
-	return file.Close()
+	input := buildPutObjectInput(
+		driver.config.BucketName,
+		driver.path(path),
+		reader,
+		o.ContentType,
+		o.ContentDisposition,
+		o.Metadata,
+	)
+	_, err := driver.client.PutObject(input)
+	return err
 }
 
 func buildInitiateMultipartUploadInput(bucket, path string, options *fs.Options) *obs.InitiateMultipartUploadInput {
@@ -33,6 +39,12 @@ func buildInitiateMultipartUploadInput(bucket, path string, options *fs.Options)
 	input.Key = path
 	input.ContentType = options.ContentType
 	input.ContentDisposition = options.ContentDisposition
+	if options.Metadata != nil {
+		input.Metadata = make(map[string]string, len(options.Metadata))
+		for key, value := range options.Metadata {
+			input.Metadata[key] = fmt.Sprintf("%v", value)
+		}
+	}
 	return input
 }
 
@@ -142,18 +154,29 @@ func (driver *obsFs) ListUploadedParts(ctx context.Context, path string, uploadI
 		Key:      path,
 		UploadId: uploadID,
 	}
-	output, err := driver.client.ListParts(input)
-	if err != nil {
-		return nil, err
-	}
 
-	parts := make([]fs.MultipartPart, 0, len(output.Parts))
-	for _, part := range output.Parts {
-		parts = append(parts, fs.MultipartPart{
-			PartNumber: part.PartNumber,
-			ETag:       part.ETag,
-			Size:       part.Size,
-		})
+	parts := make([]fs.MultipartPart, 0)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		output, err := driver.client.ListParts(input)
+		if err != nil {
+			return nil, err
+		}
+		for _, part := range output.Parts {
+			parts = append(parts, fs.MultipartPart{
+				PartNumber: part.PartNumber,
+				ETag:       part.ETag,
+				Size:       part.Size,
+			})
+		}
+		if !output.IsTruncated {
+			return parts, nil
+		}
+		if output.NextPartNumberMarker <= input.PartNumberMarker {
+			return parts, nil
+		}
+		input.PartNumberMarker = output.NextPartNumberMarker
 	}
-	return parts, nil
 }

@@ -10,6 +10,16 @@ import (
 	"github.com/goairix/fs"
 )
 
+func (driver *minioFs) endpointURL(scheme string) string {
+	host := strings.TrimRight(driver.config.Endpoint, "/")
+	if strings.Contains(host, "://") {
+		if u, err := url.Parse(host); err == nil && u.Host != "" {
+			host = u.Host
+		}
+	}
+	return fmt.Sprintf("%s://%s/%s", scheme, host, driver.config.BucketName)
+}
+
 func (driver *minioFs) SignFullUrl(ctx context.Context, path string, opts ...fs.Option) (string, error) {
 	path = driver.path(path)
 	o := &fs.Options{}
@@ -17,11 +27,11 @@ func (driver *minioFs) SignFullUrl(ctx context.Context, path string, opts ...fs.
 		opt(o)
 	}
 
-	endpoint := fmt.Sprintf("https://%s/%s", driver.config.Endpoint, driver.config.BucketName)
+	endpoint := driver.endpointURL("https")
 	cdnDomain := endpoint
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -35,9 +45,9 @@ func (driver *minioFs) SignFullUrl(ctx context.Context, path string, opts ...fs.
 		return "", err
 	}
 
-	fullUrl := strings.ReplaceAll(signUrl.String(), "http://", "https://")
+	fullUrl := strings.Replace(signUrl.String(), "http://", "https://", 1)
 	if useCdnDomain {
-		fullUrl = strings.ReplaceAll(fullUrl, endpoint, cdnDomain)
+		fullUrl = strings.Replace(fullUrl, endpoint, cdnDomain, 1)
 	}
 
 	return fullUrl, nil
@@ -50,11 +60,15 @@ func (driver *minioFs) FullUrl(ctx context.Context, path string, opts ...fs.Opti
 		opt(o)
 	}
 
-	endpoint := fmt.Sprintf("https://%s/%s", driver.config.Endpoint, driver.config.BucketName)
+	scheme := "http"
+	if driver.config.UseSSL {
+		scheme = "https"
+	}
+	endpoint := driver.endpointURL(scheme)
 	cdnDomain := endpoint
 	var useCdnDomain bool
 	if o.CdnDomain != "" {
-		cdnDomain = o.CdnDomain
+		cdnDomain = strings.TrimRight(o.CdnDomain, "/")
 		useCdnDomain = true
 	}
 
@@ -68,15 +82,15 @@ func (driver *minioFs) FullUrl(ctx context.Context, path string, opts ...fs.Opti
 		if err != nil {
 			return "", err
 		}
+		fullUrl = signUrl.String()
 		if driver.config.UseSSL {
-			fullUrl = strings.ReplaceAll(signUrl.String(), "http://", "https://")
+			fullUrl = strings.Replace(fullUrl, "http://", "https://", 1)
+		}
+		if useCdnDomain {
+			fullUrl = strings.Replace(fullUrl, endpoint, cdnDomain, 1)
 		}
 	} else {
 		fullUrl = fmt.Sprintf("%s/%s", cdnDomain, path)
-	}
-
-	if useCdnDomain {
-		fullUrl = strings.ReplaceAll(fullUrl, endpoint, cdnDomain)
 	}
 
 	return fullUrl, nil
@@ -88,7 +102,12 @@ func (driver *minioFs) RelativePath(ctx context.Context, fullUrl string, opts ..
 		return "", err
 	}
 
-	var originalPath = strings.TrimPrefix(u.Path, "/")
-	originalPath = strings.Replace(originalPath, driver.config.BucketName, "", 1)
-	return strings.TrimPrefix(originalPath, "/"), nil
+	originalPath := strings.TrimPrefix(u.Path, "/")
+	if driver.config.BucketName != "" {
+		if originalPath == driver.config.BucketName {
+			return "", nil
+		}
+		originalPath = strings.TrimPrefix(originalPath, driver.config.BucketName+"/")
+	}
+	return originalPath, nil
 }

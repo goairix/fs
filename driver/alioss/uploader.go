@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strconv"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/goairix/fs"
@@ -14,18 +15,12 @@ func (driver *ossFs) Uploader() fs.Uploader {
 }
 
 func (driver *ossFs) Upload(ctx context.Context, path string, reader io.Reader, opts ...fs.Option) error {
-	file, err := driver.Create(ctx, path, opts...)
-	if err != nil {
-		return err
+	o := &fs.Options{}
+	for _, opt := range opts {
+		opt(o)
 	}
-
-	_, err = io.Copy(file, reader)
-	if err != nil {
-		_ = file.Close()
-		return err
-	}
-
-	return file.Close()
+	options := buildPutObjectOptions(ctx, o.ContentType, o.ContentDisposition, o.Metadata)
+	return driver.bucket.PutObject(driver.path(path), reader, options...)
 }
 
 func (driver *ossFs) InitMultipartUpload(ctx context.Context, path string, opts ...fs.Option) (string, error) {
@@ -34,7 +29,7 @@ func (driver *ossFs) InitMultipartUpload(ctx context.Context, path string, opts 
 	for _, opt := range opts {
 		opt(o)
 	}
-	options := buildPutObjectOptions(ctx, o.ContentType, o.ContentDisposition, nil)
+	options := buildPutObjectOptions(ctx, o.ContentType, o.ContentDisposition, o.Metadata)
 
 	initMultipartUploadResult, err := driver.bucket.InitiateMultipartUpload(path, options...)
 	if err != nil {
@@ -151,19 +146,31 @@ func (driver *ossFs) ListUploadedParts(ctx context.Context, path string, uploadI
 		Bucket:   driver.bucket.BucketName,
 	}
 
-	// 列出已上传的分片
-	lpr, err := driver.bucket.ListUploadedParts(initMultipartUploadResult, oss.WithContext(ctx))
-	if err != nil {
-		return nil, err
+	parts := make([]fs.MultipartPart, 0)
+	marker := 0
+	for {
+		listOpts := []oss.Option{oss.WithContext(ctx)}
+		if marker > 0 {
+			listOpts = append(listOpts, oss.PartNumberMarker(marker))
+		}
+		lpr, err := driver.bucket.ListUploadedParts(initMultipartUploadResult, listOpts...)
+		if err != nil {
+			return nil, err
+		}
+		for _, part := range lpr.UploadedParts {
+			parts = append(parts, fs.MultipartPart{
+				PartNumber: part.PartNumber,
+				ETag:       part.ETag,
+				Size:       int64(part.Size),
+			})
+		}
+		if !lpr.IsTruncated {
+			return parts, nil
+		}
+		nextMarker, err := strconv.Atoi(lpr.NextPartNumberMarker)
+		if err != nil || nextMarker <= marker {
+			return parts, nil
+		}
+		marker = nextMarker
 	}
-
-	parts := make([]fs.MultipartPart, 0, len(lpr.UploadedParts))
-	for _, part := range lpr.UploadedParts {
-		parts = append(parts, fs.MultipartPart{
-			PartNumber: part.PartNumber,
-			ETag:       part.ETag,
-			Size:       int64(part.Size),
-		})
-	}
-	return parts, nil
 }
