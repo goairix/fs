@@ -1,31 +1,48 @@
-# fs v2
+# fs
 
-面向 Go 1.25+ 的统一文件系统与对象存储抽象库。
+[![Go Version](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go)](https://go.dev/)
+[![Go Reference](https://pkg.go.dev/badge/github.com/goairix/fs/v2.svg)](https://pkg.go.dev/github.com/goairix/fs/v2)
+[![CI](https://github.com/goairix/fs/actions/workflows/test.yml/badge.svg?branch=v2)](https://github.com/goairix/fs/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/goairix/fs?include_prereleases&sort=semver)](https://github.com/goairix/fs/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-- **根模块零第三方依赖**：`github.com/goairix/fs/v2` 纯标准库实现，内置核心接口、流式上传器、遍历与 `io/fs` 适配器、内存驱动 `memfs`、一致性测试套件 `fstest` 及基于 `os.Root` 沙箱的本地驱动 `driver/local`。
-- **云存储驱动按需引入**：S3、MinIO、阿里云 OSS（官方 SDK v2 + V4 签名）、华为云 OBS、腾讯云 COS 均为独立 Go 子模块，互不污染依赖树。
-- **小核心 + 可选能力接口**：杜绝半实现与静默空操作；跨驱动统一错误语义、目录语义、`SubPath` 透明隔离与分页模型。
-- **大文件与流式友好**：内置 `fs.Upload` 与 `fs.OpenWriter`，未知长度流自动按需缓冲首片或并发分片上传，所有 HTTP PUT 均携带精确 `Content-Length`；超限服务端拷贝自动切换为分片拷贝。
+面向 **Go 1.25+** 的统一文件系统与对象存储抽象库——一套正交接口，透明对接本地磁盘、内存文件系统与主流云对象存储。
+
+[详细项目与架构文档](docs/ARCHITECTURE.md) · [v0 → v2 迁移指南](docs/MIGRATION_V2.md) · [可运行示例](examples/) · [更新日志 / Releases](https://github.com/goairix/fs/releases)
+
+---
+
+## 核心特性
+
+- **根模块零第三方依赖**：`github.com/goairix/fs/v2` 纯标准库实现，内置核心接口、流式上传器、迭代器、`io/fs` 适配器、内存实现 `memfs`、一致性测试套件 `fstest` 及本地驱动 `driver/local`。
+- **云存储驱动按需独立引入**：AWS S3 / S3 兼容、MinIO、阿里云 OSS（官方 SDK v2 + V4 签名）、华为云 OBS、腾讯云 COS 均为独立 Go 子模块，互不污染依赖树。
+- **小核心 + 可选能力接口**：`fs.FS` 保持精简并在 v2 内冻结，高级能力通过 `fs.As*` 安全探测，杜绝半实现与静默空操作。
+- **跨驱动统一语义**：统一路径规范、`SubPath` 全链路透明隔离、标准哨兵错误、`ByteRange` 边界、分页游标、UTC 秒级 `ModTime` 与元数据约束。
+- **大文件与流式友好**：内置 `fs.Upload` 与 `fs.OpenWriter`，未知长度流自动单片精确 `Content-Length` 直传或并发分片上传；超大对象服务端拷贝自动切换分片拷贝；目录批量删拷全程流式低内存。
+- **安全本地沙箱**：`driver/local` 基于 Go `os.Root` 防止符号链接逃逸，原子写入文件，支持通过 `MultipartStorage` 接口自定义分片状态存储。
+
+---
 
 ## 模块与安装
 
 要求 **Go 1.25.0+**。
 
-```bash
-# 核心模块（包含 driver/local、memfs、fstest，零第三方依赖）
-go get github.com/goairix/fs/v2
+| 模块 | 说明 | 底层依赖 | 安装命令 |
+| --- | --- | --- | --- |
+| `github.com/goairix/fs/v2` | 核心接口、工具、`driver/local`、`memfs`、`fstest` | 零第三方依赖（纯标准库） | `go get github.com/goairix/fs/v2` |
+| `github.com/goairix/fs/driver/s3/v2` | AWS S3 及 S3 兼容存储（R2 / Ceph / MinIO 等） | `aws-sdk-go-v2/service/s3` | `go get github.com/goairix/fs/driver/s3/v2` |
+| `github.com/goairix/fs/driver/minio/v2` | MinIO 对象存储 | `minio-go/v7` | `go get github.com/goairix/fs/driver/minio/v2` |
+| `github.com/goairix/fs/driver/alioss/v2` | 阿里云 OSS（V4 签名） | `alibabacloud-oss-go-sdk-v2` | `go get github.com/goairix/fs/driver/alioss/v2` |
+| `github.com/goairix/fs/driver/hwobs/v2` | 华为云 OBS | `huaweicloud-sdk-go-obs` | `go get github.com/goairix/fs/driver/hwobs/v2` |
+| `github.com/goairix/fs/driver/txcos/v2` | 腾讯云 COS | `cos-go-sdk-v5` | `go get github.com/goairix/fs/driver/txcos/v2` |
 
-# 按需安装云存储驱动子模块
-go get github.com/goairix/fs/driver/s3/v2
-go get github.com/goairix/fs/driver/minio/v2
-go get github.com/goairix/fs/driver/alioss/v2
-go get github.com/goairix/fs/driver/hwobs/v2
-go get github.com/goairix/fs/driver/txcos/v2
-```
+> 当前 v2 预发布版本（如 `v2.0.0-beta.3`）需在 `go get` 时显式指定版本号，例如：`go get github.com/goairix/fs/v2@v2.0.0-beta.3`。
+
+---
 
 ## 快速开始
 
-### 本地文件系统（`driver/local`）
+### 1. 基础读写、范围读取与遍历
 
 ```go
 package main
@@ -43,6 +60,7 @@ import (
 
 func main() {
 	ctx := context.Background()
+
 	drv, err := local.New(local.Config{
 		RootPath: "./data",
 		SubPath:  "uploads",
@@ -53,22 +71,23 @@ func main() {
 	}
 	defer drv.Close()
 
-	// 写入与读取
-	if err := drv.Put(ctx, "docs/hello.txt", strings.NewReader("hello v2"),
+	// 写入对象
+	if err := drv.Put(ctx, "docs/hello.txt", strings.NewReader("hello fs v2"),
 		fs.WithContentType("text/plain"),
 	); err != nil {
 		log.Fatal(err)
 	}
 
+	// 按字节范围读取
 	rc, err := drv.Get(ctx, "docs/hello.txt", fs.WithRange(0, 5))
 	if err != nil {
 		log.Fatal(err)
 	}
-	b, _ := io.ReadAll(rc)
+	data, _ := io.ReadAll(rc)
 	_ = rc.Close()
-	fmt.Println(string(b)) // "hello"
+	fmt.Println(string(data)) // hello
 
-	// 迭代器遍历（Go 1.23+ range-over-func）
+	// 惰性分页遍历（Go 1.23+ range-over-func）
 	for entry, err := range fs.IterList(ctx, drv, "", fs.WithRecursive(true)) {
 		if err != nil {
 			log.Fatal(err)
@@ -76,7 +95,7 @@ func main() {
 		fmt.Println(entry.Path, entry.Size)
 	}
 
-	// 可选能力检测
+	// 可选能力安全探测
 	if resolver, ok := fs.AsURLResolver(drv); ok {
 		u, _ := resolver.URL(ctx, "docs/hello.txt")
 		fmt.Println(u) // https://files.example.com/uploads/docs/hello.txt
@@ -84,32 +103,33 @@ func main() {
 }
 ```
 
-### 流式上传与 `io.WriteCloser`
+### 2. 流式大文件上传、写入器与 `io/fs` 适配
 
 ```go
-// 未知长度流：<= 1 片单次 Put（带精确 Content-Length），> 1 片自动并发分片上传
+// 未知长度流：<= 1 片自动精确 Content-Length 单次 Put，> 1 片自动并发分片上传
 err := fs.Upload(ctx, drv, "archive/backup.tar.gz", unknownLenReader,
 	fs.WithPartSize(16<<20),
 	fs.WithUploadConcurrency(4),
 	fs.WithContentType("application/gzip"),
 )
 
-// 将任意驱动适配为 io.WriteCloser
+// 将任意驱动适配为流式 io.WriteCloser
 w := fs.OpenWriter(ctx, drv, "exports/report.csv", fs.WithContentType("text/csv"))
 _, _ = io.WriteString(w, "id,name\n1,alice\n")
 if err := w.Close(); err != nil {
 	log.Fatal(err)
 }
-```
 
-### 适配标准库 `io/fs.FS`
-
-```go
+// 适配标准库 io/fs.FS（可直接用于 http.FS / template.ParseFS 等）
 stdFS := fs.ToIOFS(ctx, drv)
-data, err := iofs.ReadFile(stdFS, "docs/hello.txt")
+raw, err := iofs.ReadFile(stdFS, "docs/hello.txt")
 ```
 
-## 能力矩阵
+更多云驱动（S3 / MinIO / 阿里云 OSS / 华为云 OBS / 腾讯云 COS）完整用法见 [examples/](examples/)。
+
+---
+
+## 驱动能力矩阵
 
 | 驱动 | `FS` | `MultipartUploader` | `URLResolver` | `URLSigner` | `MetadataUpdater` | `BatchDeleter` | `NativeFileFS` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -121,18 +141,48 @@ data, err := iofs.ReadFile(stdFS, "docs/hello.txt")
 | `driver/hwobs/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `driver/txcos/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 
-通过 `fs.AsMultipartUploader`、`fs.AsURLResolver`、`fs.AsURLSigner`、`fs.AsMetadataUpdater`、`fs.AsBatchDeleter`、`fs.AsNativeFileFS` 安全检测能力。
+使用 `fs.AsMultipartUploader`、`fs.AsURLResolver`、`fs.AsURLSigner`、`fs.AsMetadataUpdater`、`fs.AsBatchDeleter`、`fs.AsNativeFileFS` 进行能力探测。
 
-## 测试工具
+---
 
-- `github.com/goairix/fs/v2/memfs`：纯内存参考实现，可直接用于业务单元测试。
-- `github.com/goairix/fs/v2/fstest`：驱动一致性测试套件，任何自定义驱动均可通过 `fstest.Run(t, factory)` 验证契约合规性。
+## 文档导航
 
-## 更多文档与示例
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：完整的项目与架构文档，涵盖多模块设计、接口与能力模型、跨驱动统一语义契约、流式上传与并发机制、各云驱动配置与差异说明、测试/发布体系以及自定义驱动开发指南。
+- **[docs/MIGRATION_V2.md](docs/MIGRATION_V2.md)**：从 `v0.x` 升级至 `v2` 的破坏性变更与迁移对照表。
+- **[examples/](examples/)**：6 种存储驱动（`local`、`s3`、`minio`、`alioss`、`hwobs`、`txcos`）的可运行示例。
 
-- 从 v0 迁移指南：[docs/MIGRATION_V2.md](docs/MIGRATION_V2.md)
-- 各驱动可运行示例：[examples/](examples/)
+---
+
+## 测试与开发
+
+```bash
+# 运行根模块（含 driver/local、memfs、fstest）单元测试与竞态检测
+GOWORK=off go test -count=1 -race ./...
+```
+
+- **业务单元测试**：直接使用内置内存驱动 `github.com/goairix/fs/v2/memfs`。
+- **自定义驱动验证**：使用一致性测试套件 `github.com/goairix/fs/v2/fstest`，通过 `fstest.Run(t, factory)` 一键验证契约合规性。
+- **真实云/MinIO 集成测试**：支持通过 `FS_IT_*` 环境变量运行真实后端全量契约测试，详细变量列表见 [docs/ARCHITECTURE.md#72-真实环境集成测试环境变量](docs/ARCHITECTURE.md#72-真实环境集成测试环境变量)。
+
+---
+
+## 版本说明
+
+- **`v2`（当前主开发版本）**：面向 Go 1.25+ 的全新多模块架构，支持独立云驱动子模块。
+- **`release/v0`（`v0.3.14`）**：旧版单模块分支，已进入维护冻结状态，新项目请直接使用 `v2`。
+
+---
+
+## Contributing
+
+欢迎提交 Issue 和 Pull Request！提交代码前请确保：
+
+1. 根模块保持零第三方依赖（`go.mod` 无 `require`）；
+2. 新增或修改驱动行为通过 `fstest` 契约测试与 `go test -race ./...`；
+3. 各模块 `go.mod` 不包含本地 `replace` 指令。
+
+---
 
 ## License
 
-MIT
+本项目采用 [MIT License](LICENSE) 开源许可。
