@@ -84,7 +84,7 @@ func (d *Driver) SignGetURL(ctx context.Context, p string, opts ...fs.URLOption)
 	if d.config.SessionToken != "" {
 		q.Set("x-cos-security-token", d.config.SessionToken)
 	}
-	var presignOpt *cos.PresignedURLOptions
+	var presignOpt any
 	if len(q) > 0 {
 		presignOpt = &cos.PresignedURLOptions{Query: &q}
 	}
@@ -123,15 +123,16 @@ func (d *Driver) SignPutURL(ctx context.Context, p string, opts ...fs.URLOption)
 	if d.config.SessionToken != "" {
 		q.Set("x-cos-security-token", d.config.SessionToken)
 	}
-	var presignOpt *cos.PresignedURLOptions
+	var presignOpt any
 	if len(h) > 0 || len(q) > 0 {
-		presignOpt = &cos.PresignedURLOptions{}
+		opt := &cos.PresignedURLOptions{}
 		if len(h) > 0 {
-			presignOpt.Header = &h
+			opt.Header = &h
 		}
 		if len(q) > 0 {
-			presignOpt.Query = &q
+			opt.Query = &q
 		}
+		presignOpt = opt
 	}
 
 	u, err := d.client.Object.GetPresignedURL(ctx, http.MethodPut, key, d.config.SecretID, d.config.SecretKey, o.Expires, presignOpt)

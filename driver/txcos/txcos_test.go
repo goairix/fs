@@ -433,4 +433,31 @@ func TestURLAndPresign(t *testing.T) {
 	if !strings.Contains(putURL, "q-signature=") {
 		t.Fatalf("unexpected signed PUT URL: %q", putURL)
 	}
+
+	// 回归测试：无任何可选参数（不传 query/header 且无 SessionToken）时不能向 cos SDK 传入 typed-nil interface{}。
+	priv, err := New(Config{
+		BucketURL:  "https://example-1250000000.cos.ap-guangzhou.myqcloud.com",
+		SecretID:   "sid",
+		SecretKey:  "sk",
+		SubPath:    "uploads",
+		AccessMode: fs.Private,
+	})
+	if err != nil {
+		t.Fatalf("New private failed: %v", err)
+	}
+	privURL, err := priv.URL(ctx, "dir/a.txt")
+	if err != nil || !strings.Contains(privURL, "q-signature=") {
+		t.Fatalf("Private URL() without options = (%q, %v)", privURL, err)
+	}
+	if parsedPriv, perr := priv.ParsePath(privURL); perr != nil || parsedPriv != "dir/a.txt" {
+		t.Fatalf("Private ParsePath(%q) = (%q, %v)", privURL, parsedPriv, perr)
+	}
+	plainGet, err := priv.SignGetURL(ctx, "dir/a.txt")
+	if err != nil || !strings.Contains(plainGet, "q-signature=") {
+		t.Fatalf("SignGetURL without options = (%q, %v)", plainGet, err)
+	}
+	plainPut, err := priv.SignPutURL(ctx, "dir/a.txt")
+	if err != nil || !strings.Contains(plainPut, "q-signature=") {
+		t.Fatalf("SignPutURL without options = (%q, %v)", plainPut, err)
+	}
 }
