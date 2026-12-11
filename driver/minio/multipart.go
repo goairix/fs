@@ -144,10 +144,15 @@ func (d *Driver) ListMultiparts(ctx context.Context, opts ...fs.MultipartListOpt
 	}
 
 	listCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ch := d.client.ListIncompleteUploads(listCtx, d.config.BucketName, backendPrefix, true)
+	defer func() {
+		cancel()
+		for range ch {
+		}
+	}()
 
 	uploads := make([]fs.MultipartUpload, 0)
-	for mp := range d.client.ListIncompleteUploads(listCtx, d.config.BucketName, backendPrefix, true) {
+	for mp := range ch {
 		if mp.Err != nil {
 			return nil, mapError("list_multiparts", o.Prefix, mp.Err)
 		}

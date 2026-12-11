@@ -597,6 +597,9 @@ func (m *memFS) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpti
 	if srcLogical == "" || dstLogical == "" {
 		return fs.WrapPathError("copy_dir", src, fs.ErrInvalidPath)
 	}
+	if dstPrefix == srcPrefix || strings.HasPrefix(dstPrefix, srcPrefix) {
+		return fs.WrapPathError("copy_dir", dst, fs.ErrInvalidPath)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -631,13 +634,26 @@ func (m *memFS) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpti
 }
 
 func (m *memFS) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {
+	srcClean, err := fs.CleanPath(src)
+	if err != nil || srcClean == "" {
+		return fs.WrapPathError("move_dir", src, fs.ErrInvalidPath)
+	}
+	dstClean, err := fs.CleanPath(dst)
+	if err != nil || dstClean == "" {
+		return fs.WrapPathError("move_dir", dst, fs.ErrInvalidPath)
+	}
+	if srcClean == dstClean {
+		info, serr := m.Stat(ctx, src)
+		if serr != nil {
+			return serr
+		}
+		if !info.IsDir {
+			return fs.WrapPathError("move_dir", src, fs.ErrNotDir)
+		}
+		return nil
+	}
 	if err := m.CopyDir(ctx, src, dst, opts...); err != nil {
 		return err
-	}
-	srcClean, _ := fs.CleanPath(src)
-	dstClean, _ := fs.CleanPath(dst)
-	if srcClean == dstClean {
-		return nil
 	}
 	return m.DeleteDir(ctx, src, opts...)
 }

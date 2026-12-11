@@ -117,6 +117,17 @@ func runDirectories(t *testing.T, fsys fs.FS) {
 		t.Fatalf("recursive List = %v, want %v", recPaths, wantRec)
 	}
 
+	// CopyDir & MoveDir reject destination inside source
+	if err = fsys.CopyDir(ctx, "tree", "tree/nested_copy"); !errors.Is(err, fs.ErrInvalidPath) {
+		t.Fatalf("CopyDir(dst inside src) err = %v, want ErrInvalidPath", err)
+	}
+	if err = fsys.MoveDir(ctx, "tree", "tree/nested_move"); !errors.Is(err, fs.ErrInvalidPath) {
+		t.Fatalf("MoveDir(dst inside src) err = %v, want ErrInvalidPath", err)
+	}
+	if ok, e := fsys.Exists(ctx, "tree/nested_move"); e != nil || ok {
+		t.Fatalf("MoveDir(dst inside src) left dirty dir: ok=%v err=%v", ok, e)
+	}
+
 	// CopyDir & MoveDir
 	if err = fsys.CopyDir(ctx, "tree", "tree_copy", fs.WithConcurrency(2)); err != nil {
 		t.Fatalf("CopyDir: %v", err)

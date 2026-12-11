@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -316,12 +317,15 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 				}
 				return nil, mapError("get", p, herr)
 			}
+			if head == nil {
+				return nil, fs.WrapPathError("get", p, fs.ErrNotFound)
+			}
 			if o.Range.Offset > aws.ToInt64(head.ContentLength) {
 				return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
 			}
 			return io.NopCloser(bytes.NewReader(nil)), nil
 		}
-		if o.Range.Length < 0 {
+		if o.Range.Length < 0 || o.Range.Offset > math.MaxInt64-o.Range.Length+1 {
 			input.Range = aws.String(fmt.Sprintf("bytes=%d-", o.Range.Offset))
 		} else {
 			input.Range = aws.String(fmt.Sprintf("bytes=%d-%d", o.Range.Offset, o.Range.Offset+o.Range.Length-1))
@@ -336,7 +340,7 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 				Bucket: aws.String(d.config.BucketName),
 				Key:    aws.String(key),
 			})
-			if herr == nil && o.Range.Offset == aws.ToInt64(head.ContentLength) {
+			if herr == nil && head != nil && o.Range.Offset == aws.ToInt64(head.ContentLength) {
 				return io.NopCloser(bytes.NewReader(nil)), nil
 			}
 			return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
@@ -347,6 +351,9 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 			}
 		}
 		return nil, mapError("get", p, err)
+	}
+	if out == nil || out.Body == nil {
+		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	return out.Body, nil
 }
@@ -361,6 +368,9 @@ func (d *Driver) hasDir(ctx context.Context, backendKey string) (bool, error) {
 	})
 	if err != nil {
 		return false, err
+	}
+	if out == nil {
+		return false, nil
 	}
 	return len(out.Contents) > 0 || len(out.CommonPrefixes) > 0, nil
 }
@@ -401,7 +411,7 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 		Bucket: aws.String(d.config.BucketName),
 		Key:    aws.String(key),
 	})
-	if err == nil {
+	if err == nil && head != nil {
 		return &fs.ObjectInfo{
 			Path:        logical,
 			Name:        path.Base(logical),
@@ -504,6 +514,9 @@ func (d *Driver) deleteKeys(ctx context.Context, op string, keys []string) error
 		if err != nil {
 			return mapError(op, "", err)
 		}
+		if out == nil {
+			continue
+		}
 		for _, derr := range out.Errors {
 			errs = append(errs, fmt.Errorf("delete %q (%s): %s",
 				aws.ToString(derr.Key), aws.ToString(derr.Code), aws.ToString(derr.Message)))
@@ -562,10 +575,16 @@ func (d *Driver) Copy(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return mapError("copy", src, err)
 	}
+	if head == nil {
+		return fs.WrapPathError("copy", src, fs.ErrNotFound)
+	}
+	if srcKey == dstKey {
+		return nil
+	}
 
 	size := aws.ToInt64(head.ContentLength)
 	if size > d.maxSingleCopySize {
-		return d.copyMultipart(ctx, "copy", srcKey, dstKey, size,
+		return d.copyMultipart(ctx, "copy", dst, srcKey, dstKey, size,
 			aws.ToString(head.ContentType),
 			aws.ToString(head.ContentDisposition),
 			aws.ToString(head.CacheControl),
@@ -648,6 +667,9 @@ func (d *Driver) List(ctx context.Context, dir string, opts ...fs.ListOption) (*
 		if lerr != nil {
 			return nil, mapError("list", dir, lerr)
 		}
+		if out == nil {
+			return &fs.ListResult{}, nil
+		}
 
 		items := make([]fs.ObjectInfo, 0, len(out.Contents)+len(out.CommonPrefixes))
 		for _, obj := range out.Contents {
@@ -729,6 +751,9 @@ func (d *Driver) DeleteDir(ctx context.Context, dir string, opts ...fs.DirOption
 		if lerr != nil {
 			return mapError("delete_dir", dir, lerr)
 		}
+		if out == nil {
+			continue
+		}
 		keys := make([]string, 0, len(out.Contents))
 		for _, obj := range out.Contents {
 			keys = append(keys, aws.ToString(obj.Key))
@@ -761,6 +786,9 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 	if srcLogical == "" || dstLogical == "" {
 		return fs.WrapPathError("copy_dir", src, fs.ErrInvalidPath)
 	}
+	if dstPrefix == srcPrefix || strings.HasPrefix(dstPrefix, srcPrefix) {
+		return fs.WrapPathError("copy_dir", dst, fs.ErrInvalidPath)
+	}
 
 	type copyTask struct {
 		srcKey string
@@ -776,6 +804,9 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		out, lerr := paginator.NextPage(ctx)
 		if lerr != nil {
 			return mapError("copy_dir", src, lerr)
+		}
+		if out == nil {
+			continue
 		}
 		for _, obj := range out.Contents {
 			k := aws.ToString(obj.Key)
@@ -813,10 +844,13 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 					Bucket: aws.String(d.config.BucketName),
 					Key:    aws.String(tk.srcKey),
 				})
-				if herr != nil {
+				switch {
+				case herr != nil:
 					cerr = mapError("copy_dir", src, herr)
-				} else {
-					cerr = d.copyMultipart(ctx, "copy_dir", tk.srcKey, tk.dstKey, tk.size,
+				case head == nil:
+					cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+				default:
+					cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
 						aws.ToString(head.ContentType),
 						aws.ToString(head.ContentDisposition),
 						aws.ToString(head.CacheControl),
@@ -848,13 +882,26 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 }
 
 func (d *Driver) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {
+	srcClean, err := fs.CleanPath(src)
+	if err != nil || srcClean == "" {
+		return fs.WrapPathError("move_dir", src, fs.ErrInvalidPath)
+	}
+	dstClean, err := fs.CleanPath(dst)
+	if err != nil || dstClean == "" {
+		return fs.WrapPathError("move_dir", dst, fs.ErrInvalidPath)
+	}
+	if srcClean == dstClean {
+		info, serr := d.Stat(ctx, src)
+		if serr != nil {
+			return serr
+		}
+		if info == nil || !info.IsDir {
+			return fs.WrapPathError("move_dir", src, fs.ErrNotDir)
+		}
+		return nil
+	}
 	if err := d.CopyDir(ctx, src, dst, opts...); err != nil {
 		return err
-	}
-	srcClean, _ := fs.CleanPath(src)
-	dstClean, _ := fs.CleanPath(dst)
-	if srcClean == dstClean {
-		return nil
 	}
 	return d.DeleteDir(ctx, src, opts...)
 }
@@ -865,6 +912,9 @@ func (d *Driver) GetMetadata(ctx context.Context, p string) (fs.Metadata, error)
 	info, err := d.Stat(ctx, p)
 	if err != nil {
 		return nil, err
+	}
+	if info == nil {
+		return nil, fs.WrapPathError("get_metadata", p, fs.ErrNotFound)
 	}
 	if info.IsDir {
 		return nil, fs.WrapPathError("get_metadata", p, fs.ErrIsDir)
@@ -900,6 +950,9 @@ func (d *Driver) SetMetadata(ctx context.Context, p string, metadata fs.Metadata
 	if err != nil {
 		return mapError("set_metadata", p, err)
 	}
+	if head == nil {
+		return fs.WrapPathError("set_metadata", p, fs.ErrNotFound)
+	}
 
 	ct := aws.ToString(head.ContentType)
 	if o.ContentType != "" {
@@ -916,7 +969,7 @@ func (d *Driver) SetMetadata(ctx context.Context, p string, metadata fs.Metadata
 
 	size := aws.ToInt64(head.ContentLength)
 	if size > d.maxSingleCopySize {
-		return d.copyMultipart(ctx, "set_metadata", key, key, size, ct, cd, cc, validated)
+		return d.copyMultipart(ctx, "set_metadata", p, key, key, size, ct, cd, cc, validated)
 	}
 
 	input := &s3.CopyObjectInput{

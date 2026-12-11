@@ -2,6 +2,7 @@ package fs
 
 import (
 	"context"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -254,7 +255,6 @@ var extToMimeType = map[string]string{
 	".awb":           "audio/amr-wb",
 	".axs":           "application/olescript",
 	".bas":           "text/plain",
-	".bin ":          "application/octet-stream",
 	".bld":           "application/bld",
 	".bld2":          "application/bld2",
 	".bpk":           "application/octet-stream",
@@ -570,10 +570,8 @@ func TypeByExtension(filePath string) string {
 	typ := mime.TypeByExtension(path.Ext(filePath))
 	if typ == "" {
 		typ = extToMimeType[strings.ToLower(path.Ext(filePath))]
-	} else {
-		if strings.HasPrefix(typ, "text/") && strings.Contains(typ, "charset=") {
-			typ = removeCharsetInMimeType(typ)
-		}
+	} else if strings.HasPrefix(typ, "text/") && strings.Contains(typ, "charset=") {
+		typ = removeCharsetInMimeType(typ)
 	}
 	return typ
 }
@@ -605,6 +603,9 @@ func DetectMIME(ctx context.Context, fsys FS, p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if info == nil {
+		return "", WrapPathError("detect_mime", p, ErrNotFound)
+	}
 	if info.IsDir {
 		return "", WrapPathError("detect_mime", p, ErrIsDir)
 	}
@@ -620,7 +621,7 @@ func DetectMIME(ctx context.Context, fsys FS, p string) (string, error) {
 
 	buf := make([]byte, 512)
 	n, err := io.ReadFull(rc, buf)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return "", err
 	}
 	detected := http.DetectContentType(buf[:n])

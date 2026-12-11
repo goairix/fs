@@ -54,6 +54,9 @@ func (d *Driver) InitMultipart(ctx context.Context, p string, opts ...fs.Multipa
 	if err != nil {
 		return "", mapError("init_multipart", p, err)
 	}
+	if out == nil {
+		return "", fs.WrapPathError("init_multipart", p, fmt.Errorf("alioss: empty initiate multipart response"))
+	}
 	return oss.ToString(out.UploadId), nil
 }
 
@@ -88,9 +91,13 @@ func (d *Driver) UploadPart(ctx context.Context, p, uploadID string, partNumber 
 	if err != nil {
 		return fs.MultipartPart{}, mapError("upload_part", p, err)
 	}
+	var etag string
+	if out != nil {
+		etag = strings.Trim(oss.ToString(out.ETag), `"`)
+	}
 	return fs.MultipartPart{
 		PartNumber: partNumber,
-		ETag:       strings.Trim(oss.ToString(out.ETag), `"`),
+		ETag:       etag,
 		Size:       size,
 	}, nil
 }
@@ -186,6 +193,9 @@ func (d *Driver) ListMultiparts(ctx context.Context, opts ...fs.MultipartListOpt
 		if err != nil {
 			return nil, mapError("list_multiparts", o.Prefix, err)
 		}
+		if out == nil {
+			break
+		}
 		for _, u := range out.Uploads {
 			logical, ok := d.scope.FromBackend(oss.ToString(u.Key))
 			if !ok {
@@ -236,6 +246,9 @@ func (d *Driver) ListParts(ctx context.Context, p, uploadID string) ([]fs.Multip
 		if err != nil {
 			return nil, mapError("list_parts", p, err)
 		}
+		if out == nil {
+			continue
+		}
 		for _, part := range out.Parts {
 			parts = append(parts, fs.MultipartPart{
 				PartNumber: int(part.PartNumber),
@@ -248,7 +261,7 @@ func (d *Driver) ListParts(ctx context.Context, p, uploadID string) ([]fs.Multip
 }
 
 // copyMultipart 使用 UploadPartCopy 处理超过单次 CopyObject 上限（1 GiB）的对象拷贝或元数据替换。
-func (d *Driver) copyMultipart(ctx context.Context, op, srcKey, dstKey string, totalSize int64, ct, cd, cc string, meta fs.Metadata) error {
+func (d *Driver) copyMultipart(ctx context.Context, op, logicalPath, srcKey, dstKey string, totalSize int64, ct, cd, cc string, meta fs.Metadata) error {
 	partSize := fs.ComputePartSize(defaultCopyPartSize, totalSize)
 	initReq := &oss.InitiateMultipartUploadRequest{
 		Bucket: oss.Ptr(d.config.BucketName),
@@ -269,7 +282,10 @@ func (d *Driver) copyMultipart(ctx context.Context, op, srcKey, dstKey string, t
 
 	initOut, err := d.client.InitiateMultipartUpload(ctx, initReq)
 	if err != nil {
-		return mapError(op, dstKey, err)
+		return mapError(op, logicalPath, err)
+	}
+	if initOut == nil {
+		return fs.WrapPathError(op, logicalPath, fmt.Errorf("alioss: empty initiate multipart response"))
 	}
 	uploadID := oss.ToString(initOut.UploadId)
 	abort := func() {
@@ -298,11 +314,15 @@ func (d *Driver) copyMultipart(ctx context.Context, op, srcKey, dstKey string, t
 		})
 		if cerr != nil {
 			abort()
-			return mapError(op, dstKey, cerr)
+			return mapError(op, logicalPath, cerr)
+		}
+		var etag string
+		if res != nil {
+			etag = quoteETag(oss.ToString(res.ETag))
 		}
 		completed = append(completed, oss.UploadPart{
 			PartNumber: partNum,
-			ETag:       oss.Ptr(quoteETag(oss.ToString(res.ETag))),
+			ETag:       oss.Ptr(etag),
 		})
 		partNum++
 	}
@@ -316,7 +336,7 @@ func (d *Driver) copyMultipart(ctx context.Context, op, srcKey, dstKey string, t
 		},
 	}); err != nil {
 		abort()
-		return mapError(op, dstKey, err)
+		return mapError(op, logicalPath, err)
 	}
 	return nil
 }

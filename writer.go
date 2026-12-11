@@ -17,6 +17,9 @@ type pipeWriter struct {
 // OpenWriter 基于 io.Pipe 返回一个流式 io.WriteCloser，后台调用 fsys.Put，
 // 避免在内存中全量缓冲整个对象。Close 是幂等的，并会等待 Put 完成并返回其错误。
 func OpenWriter(ctx context.Context, fsys FS, p string, opts ...PutOption) io.WriteCloser {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pr, pw := io.Pipe()
 	w := &pipeWriter{
 		ctx:  ctx,

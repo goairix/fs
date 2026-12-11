@@ -114,6 +114,9 @@ func (d *Driver) SignGetURL(ctx context.Context, p string, opts ...fs.URLOption)
 	if err != nil {
 		return "", mapError("sign_get_url", p, err)
 	}
+	if res == nil {
+		return "", fs.WrapPathError("sign_get_url", p, fmt.Errorf("alioss: empty presign response"))
+	}
 	return replaceOriginWithCDN(res.URL, o.CDNDomain, d.config.UsePathStyle, d.config.BucketName)
 }
 
@@ -143,6 +146,9 @@ func (d *Driver) SignPutURL(ctx context.Context, p string, opts ...fs.URLOption)
 	res, err := d.client.Presign(ctx, req, oss.PresignExpires(o.Expires))
 	if err != nil {
 		return "", mapError("sign_put_url", p, err)
+	}
+	if res == nil {
+		return "", fs.WrapPathError("sign_put_url", p, fmt.Errorf("alioss: empty presign response"))
 	}
 	return res.URL, nil
 }

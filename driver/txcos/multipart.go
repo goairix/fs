@@ -49,6 +49,9 @@ func (d *Driver) InitMultipart(ctx context.Context, p string, opts ...fs.Multipa
 	if err != nil {
 		return "", mapError("init_multipart", p, err)
 	}
+	if res == nil {
+		return "", fs.WrapPathError("init_multipart", p, fmt.Errorf("txcos: empty initiate multipart response"))
+	}
 	return res.UploadID, nil
 }
 
@@ -84,7 +87,7 @@ func (d *Driver) UploadPart(ctx context.Context, p, uploadID string, partNumber 
 		return fs.MultipartPart{}, mapError("upload_part", p, err)
 	}
 	var etag string
-	if resp != nil {
+	if resp != nil && resp.Response != nil {
 		etag = strings.Trim(resp.Header.Get("ETag"), `"`)
 	}
 	return fs.MultipartPart{
@@ -176,6 +179,9 @@ func (d *Driver) ListMultiparts(ctx context.Context, opts ...fs.MultipartListOpt
 		if err != nil {
 			return nil, mapError("list_multiparts", o.Prefix, err)
 		}
+		if res == nil {
+			break
+		}
 		for _, u := range res.Uploads {
 			logical, ok := d.scope.FromBackend(u.Key)
 			if !ok {
@@ -223,6 +229,9 @@ func (d *Driver) ListParts(ctx context.Context, p, uploadID string) ([]fs.Multip
 		if err != nil {
 			return nil, mapError("list_parts", p, err)
 		}
+		if res == nil {
+			break
+		}
 		for _, part := range res.Parts {
 			parts = append(parts, fs.MultipartPart{
 				PartNumber: part.PartNumber,
@@ -239,7 +248,7 @@ func (d *Driver) ListParts(ctx context.Context, p, uploadID string) ([]fs.Multip
 }
 
 // copyMultipart 使用 CopyPart 处理超过单次 Copy 上限（5 GiB）的对象拷贝或元数据替换。
-func (d *Driver) copyMultipart(ctx context.Context, op, srcKey, dstKey string, totalSize int64, ct, cd, cc string, meta fs.Metadata) error {
+func (d *Driver) copyMultipart(ctx context.Context, op, logicalPath, srcKey, dstKey string, totalSize int64, ct, cd, cc string, meta fs.Metadata) error {
 	partSize := fs.ComputePartSize(defaultCopyPartSize, totalSize)
 	hdrOpt := &cos.ObjectPutHeaderOptions{
 		ContentType:        ct,
@@ -252,7 +261,10 @@ func (d *Driver) copyMultipart(ctx context.Context, op, srcKey, dstKey string, t
 	})
 	closeResponse(initResp)
 	if err != nil {
-		return mapError(op, dstKey, err)
+		return mapError(op, logicalPath, err)
+	}
+	if initRes == nil {
+		return fs.WrapPathError(op, logicalPath, fmt.Errorf("txcos: empty initiate multipart response"))
 	}
 	uploadID := initRes.UploadID
 	abort := func() {
@@ -275,11 +287,15 @@ func (d *Driver) copyMultipart(ctx context.Context, op, srcKey, dstKey string, t
 		closeResponse(resp)
 		if cerr != nil {
 			abort()
-			return mapError(op, dstKey, cerr)
+			return mapError(op, logicalPath, cerr)
+		}
+		var etag string
+		if res != nil {
+			etag = quoteETag(res.ETag)
 		}
 		completed = append(completed, cos.Object{
 			PartNumber: partNum,
-			ETag:       quoteETag(res.ETag),
+			ETag:       etag,
 		})
 		partNum++
 	}
@@ -290,7 +306,7 @@ func (d *Driver) copyMultipart(ctx context.Context, op, srcKey, dstKey string, t
 	closeResponse(compResp)
 	if err != nil {
 		abort()
-		return mapError(op, dstKey, err)
+		return mapError(op, logicalPath, err)
 	}
 	return nil
 }

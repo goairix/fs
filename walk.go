@@ -27,12 +27,15 @@ func IterList(ctx context.Context, fsys FS, dir string, opts ...ListOption) iter
 				yield(ObjectInfo{}, err)
 				return
 			}
+			if res == nil {
+				return
+			}
 			for _, item := range res.Items {
 				if !yield(item, nil) {
 					return
 				}
 			}
-			if !res.HasMore {
+			if !res.HasMore || res.NextCursor == "" || res.NextCursor == cursor {
 				return
 			}
 			cursor = res.NextCursor

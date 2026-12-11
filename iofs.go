@@ -2,7 +2,6 @@ package fs
 
 import (
 	"context"
-	"errors"
 	"io"
 	iofs "io/fs"
 	"path"
@@ -56,6 +55,9 @@ func (a *iofsAdapter) Open(name string) (iofs.File, error) {
 	if err != nil {
 		return nil, &iofs.PathError{Op: "open", Path: name, Err: err}
 	}
+	if info == nil {
+		return nil, &iofs.PathError{Op: "open", Path: name, Err: ErrNotFound}
+	}
 	if info.IsDir {
 		return &iofsDirFile{
 			adapter: a,
@@ -86,6 +88,9 @@ func (a *iofsAdapter) Stat(name string) (iofs.FileInfo, error) {
 	if err != nil {
 		return nil, &iofs.PathError{Op: "stat", Path: name, Err: err}
 	}
+	if info == nil {
+		return nil, &iofs.PathError{Op: "stat", Path: name, Err: ErrNotFound}
+	}
 	return objectFileInfo{info: *info}, nil
 }
 
@@ -98,6 +103,9 @@ func (a *iofsAdapter) ReadDir(name string) ([]iofs.DirEntry, error) {
 		info, serr := a.fsys.Stat(a.ctx, logical)
 		if serr != nil {
 			return nil, &iofs.PathError{Op: "readdir", Path: name, Err: serr}
+		}
+		if info == nil {
+			return nil, &iofs.PathError{Op: "readdir", Path: name, Err: ErrNotFound}
 		}
 		if !info.IsDir {
 			return nil, &iofs.PathError{Op: "readdir", Path: name, Err: ErrNotDir}
@@ -245,6 +253,3 @@ func (e objectDirEntry) Type() iofs.FileMode {
 func (e objectDirEntry) Info() (iofs.FileInfo, error) {
 	return objectFileInfo(e), nil
 }
-
-// 确保 iofsErr 包内引用（保留 errors 导入扩展性）
-var _ = errors.Is

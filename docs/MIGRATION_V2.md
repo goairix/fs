@@ -85,11 +85,10 @@ v2 坚持**根模块零第三方依赖**且**仓库内不内置任何 Redis 实�
 
 ```go
 type MultipartStorage interface {
-    Create(ctx context.Context, state *MultipartState) error
+    Save(ctx context.Context, upload *MultipartState) error
     Get(ctx context.Context, uploadID string) (*MultipartState, error)
-    SavePart(ctx context.Context, uploadID string, part fs.MultipartPart) error
     Delete(ctx context.Context, uploadID string) error
-    List(ctx context.Context, prefix string) ([]*MultipartState, error)
+    List(ctx context.Context) ([]*MultipartState, error)
 }
 ```
 

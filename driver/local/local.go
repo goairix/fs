@@ -153,13 +153,13 @@ func (d *localFS) mapErr(err error) error {
 		return nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%v: %w", err, fs.ErrNotFound)
+		return fmt.Errorf("%w: %w", fs.ErrNotFound, err)
 	}
 	if errors.Is(err, os.ErrPermission) {
-		return fmt.Errorf("%v: %w", err, fs.ErrPermission)
+		return fmt.Errorf("%w: %w", fs.ErrPermission, err)
 	}
 	if errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("%v: %w", err, fs.ErrAlreadyExists)
+		return fmt.Errorf("%w: %w", fs.ErrAlreadyExists, err)
 	}
 	return err
 }
@@ -382,9 +382,9 @@ func (d *localFS) DeleteBatch(ctx context.Context, paths []string) error {
 		}
 		keys = append(keys, key)
 	}
-	for _, key := range keys {
+	for i, key := range keys {
 		if err := d.root.Remove(key); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fs.WrapPathError("delete_batch", key, d.mapErr(err))
+			return fs.WrapPathError("delete_batch", paths[i], d.mapErr(err))
 		}
 	}
 	return nil
@@ -401,7 +401,8 @@ func (d *localFS) Copy(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, _, err = d.resolveUserPath("copy", dst, false); err != nil {
+	dstKey, _, err := d.resolveUserPath("copy", dst, false)
+	if err != nil {
 		return err
 	}
 	f, err := d.root.Open(srcKey)
@@ -415,6 +416,9 @@ func (d *localFS) Copy(ctx context.Context, src, dst string) error {
 	}
 	if info.IsDir() {
 		return fs.WrapPathError("copy", src, fs.ErrIsDir)
+	}
+	if srcKey == dstKey {
+		return nil
 	}
 	return d.Put(ctx, dst, f, fs.WithFileMode(info.Mode().Perm()))
 }
@@ -742,6 +746,9 @@ func (d *localFS) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOp
 	}
 	if srcBackend == dstBackend {
 		return nil
+	}
+	if strings.HasPrefix(dstBackend, srcBackend+"/") {
+		return fs.WrapPathError("move_dir", dst, fs.ErrInvalidPath)
 	}
 	if parent := path.Dir(dstBackend); parent != "." && parent != "" {
 		if err = d.root.MkdirAll(parent, 0755); err != nil {

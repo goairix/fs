@@ -76,7 +76,7 @@ func (d *localFS) UploadPart(ctx context.Context, p, uploadID string, partNumber
 	if err != nil {
 		return fs.MultipartPart{}, fs.WrapPathError("upload_part", p, err)
 	}
-	if state.Path != logical {
+	if state == nil || state.Path != logical {
 		return fs.MultipartPart{}, fs.WrapPathError("upload_part", p, fs.ErrNotFound)
 	}
 
@@ -117,9 +117,12 @@ func (d *localFS) UploadPart(ctx context.Context, p, uploadID string, partNumber
 	// 短暂持锁更新分片状态
 	d.mu.Lock()
 	latest, err := d.storage.Get(ctx, uploadID)
-	if err != nil {
+	if err != nil || latest == nil {
 		d.mu.Unlock()
 		_ = os.Remove(fullPartPath)
+		if err == nil {
+			err = fs.ErrNotFound
+		}
 		return fs.MultipartPart{}, fs.WrapPathError("upload_part", p, err)
 	}
 	if latest.Parts == nil {
@@ -166,7 +169,7 @@ func (d *localFS) CompleteMultipart(ctx context.Context, p, uploadID string, par
 		d.mu.Unlock()
 		return fs.WrapPathError("complete_multipart", p, err)
 	}
-	if state.Path != logical {
+	if state == nil || state.Path != logical {
 		d.mu.Unlock()
 		return fs.WrapPathError("complete_multipart", p, fs.ErrNotFound)
 	}
@@ -244,7 +247,7 @@ func (d *localFS) CompleteMultipart(ctx context.Context, p, uploadID string, par
 
 	// 合并成功后短暂持锁清理状态和分片文件
 	d.mu.Lock()
-	if latest, gerr := d.storage.Get(ctx, uploadID); gerr == nil {
+	if latest, gerr := d.storage.Get(ctx, uploadID); gerr == nil && latest != nil {
 		for _, ps := range latest.Parts {
 			if ps.File != "" {
 				_ = os.Remove(filepath.Join(d.tempDir, ps.File))
@@ -267,7 +270,8 @@ func (d *localFS) AbortMultipart(ctx context.Context, p, uploadID string) error 
 	if err := d.checkOpen("abort_multipart", p); err != nil {
 		return err
 	}
-	if _, _, err := d.resolveUserPath("abort_multipart", p, false); err != nil {
+	_, logical, err := d.resolveUserPath("abort_multipart", p, false)
+	if err != nil {
 		return err
 	}
 
@@ -279,6 +283,10 @@ func (d *localFS) AbortMultipart(ctx context.Context, p, uploadID string) error 
 			return nil
 		}
 		return fs.WrapPathError("abort_multipart", p, err)
+	}
+	if state == nil || state.Path != logical {
+		d.mu.Unlock()
+		return nil
 	}
 	_ = d.storage.Delete(ctx, uploadID)
 	d.mu.Unlock()
@@ -320,6 +328,9 @@ func (d *localFS) ListMultiparts(ctx context.Context, opts ...fs.MultipartListOp
 
 	out := make([]fs.MultipartUpload, 0, len(states))
 	for _, st := range states {
+		if st == nil {
+			continue
+		}
 		if prefix != "" && !strings.HasPrefix(st.Path, prefix) {
 			continue
 		}
@@ -356,7 +367,7 @@ func (d *localFS) ListParts(ctx context.Context, p, uploadID string) ([]fs.Multi
 	if err != nil {
 		return nil, fs.WrapPathError("list_parts", p, err)
 	}
-	if state.Path != logical {
+	if state == nil || state.Path != logical {
 		return nil, fs.WrapPathError("list_parts", p, fs.ErrNotFound)
 	}
 

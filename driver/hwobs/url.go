@@ -122,6 +122,9 @@ func (d *Driver) SignGetURL(ctx context.Context, p string, opts ...fs.URLOption)
 	if err != nil {
 		return "", mapError("sign_get_url", p, err)
 	}
+	if out == nil {
+		return "", fs.WrapPathError("sign_get_url", p, fmt.Errorf("hwobs: empty signed url response"))
+	}
 	return replaceOriginWithCDN(out.SignedUrl, o.CDNDomain, d.config.UsePathStyle, d.config.BucketName)
 }
 
@@ -162,6 +165,9 @@ func (d *Driver) SignPutURL(ctx context.Context, p string, opts ...fs.URLOption)
 	out, err := d.client.CreateSignedUrl(input)
 	if err != nil {
 		return "", mapError("sign_put_url", p, err)
+	}
+	if out == nil {
+		return "", fs.WrapPathError("sign_put_url", p, fmt.Errorf("hwobs: empty signed url response"))
 	}
 	return out.SignedUrl, nil
 }

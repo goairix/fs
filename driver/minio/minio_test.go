@@ -245,3 +245,83 @@ func TestMinIOErrorMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestMinIOGetRangeZeroToEndAndSelfCopy(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		gotRanges   []string
+		gotPutCalls int
+	)
+	payload := "full-minio-content"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Has("location") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<LocationConstraint>us-east-1</LocationConstraint>`)
+			return
+		}
+		switch req.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Last-Modified", "Mon, 02 Jan 2026 15:04:05 GMT")
+			w.Header().Set("ETag", `"e1"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			mu.Lock()
+			gotRanges = append(gotRanges, req.Header.Get("Range"))
+			mu.Unlock()
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Last-Modified", "Mon, 02 Jan 2026 15:04:05 GMT")
+			w.Header().Set("ETag", `"e1"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, payload)
+		case http.MethodPut:
+			mu.Lock()
+			gotPutCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := New(Config{
+		Endpoint:        srv.URL,
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		BucketName:      "test-bucket",
+		Location:        "us-east-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// WithRange(0, -1) 不应发 bytes=0-0（minio-go SetRange(0,0) 陷阱），应读取完整对象
+	rc, err := drv.Get(ctx, "a.txt", fs.WithRange(0, -1))
+	if err != nil {
+		t.Fatalf("Get WithRange(0, -1): %v", err)
+	}
+	data, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(data) != payload {
+		t.Fatalf("Get WithRange(0, -1) = %q, want %q", string(data), payload)
+	}
+	mu.Lock()
+	for _, r := range gotRanges {
+		if r == "bytes=0-0" {
+			t.Fatalf("unexpected bytes=0-0 Range header on WithRange(0, -1)")
+		}
+	}
+	mu.Unlock()
+
+	// Copy(src, src) 应短路成功，不触发 S3/MinIO 的 400 InvalidRequest
+	if err = drv.Copy(ctx, "a.txt", "a.txt"); err != nil {
+		t.Fatalf("self Copy failed: %v", err)
+	}
+	mu.Lock()
+	if gotPutCalls != 0 {
+		t.Fatalf("self Copy issued %d PUT calls, want 0", gotPutCalls)
+	}
+	mu.Unlock()
+}

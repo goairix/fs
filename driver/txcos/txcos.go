@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -122,7 +123,7 @@ func (d *Driver) Close() error {
 }
 
 func closeResponse(resp *cos.Response) {
-	if resp != nil && resp.Body != nil {
+	if resp != nil && resp.Response != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
 }
@@ -195,7 +196,7 @@ func parseTime(raw string) time.Time {
 }
 
 func headContentLength(resp *cos.Response) int64 {
-	if resp == nil {
+	if resp == nil || resp.Response == nil {
 		return 0
 	}
 	if resp.ContentLength >= 0 {
@@ -331,13 +332,16 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 				}
 				return nil, mapError("get", p, herr)
 			}
+			if head == nil || head.Response == nil {
+				return nil, fs.WrapPathError("get", p, fs.ErrNotFound)
+			}
 			if o.Range.Offset > headContentLength(head) {
 				return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
 			}
 			return io.NopCloser(bytes.NewReader(nil)), nil
 		}
 		getOpt = &cos.ObjectGetOptions{}
-		if o.Range.Length < 0 {
+		if o.Range.Length < 0 || o.Range.Offset > math.MaxInt64-o.Range.Length+1 {
 			getOpt.Range = fmt.Sprintf("bytes=%d-", o.Range.Offset)
 		} else {
 			getOpt.Range = fmt.Sprintf("bytes=%d-%d", o.Range.Offset, o.Range.Offset+o.Range.Length-1)
@@ -350,7 +354,7 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 		if o.Range != nil && isHTTPStatus(err, http.StatusRequestedRangeNotSatisfiable) {
 			head, herr := d.client.Object.Head(ctx, key, nil)
 			closeResponse(head)
-			if herr == nil && o.Range.Offset == headContentLength(head) {
+			if herr == nil && head != nil && head.Response != nil && o.Range.Offset == headContentLength(head) {
 				return io.NopCloser(bytes.NewReader(nil)), nil
 			}
 			return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
@@ -361,6 +365,9 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 			}
 		}
 		return nil, mapError("get", p, err)
+	}
+	if resp == nil || resp.Response == nil || resp.Body == nil {
+		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	return resp.Body, nil
 }
@@ -375,6 +382,9 @@ func (d *Driver) hasDir(ctx context.Context, backendKey string) (bool, error) {
 	closeResponse(resp)
 	if err != nil {
 		return false, err
+	}
+	if res == nil {
+		return false, nil
 	}
 	return len(res.Contents) > 0 || len(res.CommonPrefixes) > 0, nil
 }
@@ -402,7 +412,7 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 
 	head, err := d.client.Object.Head(ctx, key, nil)
 	closeResponse(head)
-	if err == nil {
+	if err == nil && head != nil && head.Response != nil {
 		return &fs.ObjectInfo{
 			Path:        logical,
 			Name:        path.Base(logical),
@@ -498,6 +508,9 @@ func (d *Driver) deleteKeys(ctx context.Context, op string, keys []string) error
 		if err != nil {
 			return mapError(op, "", err)
 		}
+		if out == nil {
+			continue
+		}
 		for _, derr := range out.Errors {
 			errs = append(errs, fmt.Errorf("delete %q (%s): %s", derr.Key, derr.Code, derr.Message))
 		}
@@ -553,10 +566,16 @@ func (d *Driver) Copy(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return mapError("copy", src, err)
 	}
+	if head == nil || head.Response == nil {
+		return fs.WrapPathError("copy", src, fs.ErrNotFound)
+	}
+	if srcKey == dstKey {
+		return nil
+	}
 
 	size := headContentLength(head)
 	if size > d.maxSingleCopySize {
-		return d.copyMultipart(ctx, "copy", srcKey, dstKey, size,
+		return d.copyMultipart(ctx, "copy", dst, srcKey, dstKey, size,
 			head.Header.Get("Content-Type"),
 			head.Header.Get("Content-Disposition"),
 			head.Header.Get("Cache-Control"),
@@ -634,6 +653,9 @@ func (d *Driver) List(ctx context.Context, dir string, opts ...fs.ListOption) (*
 		closeResponse(resp)
 		if lerr != nil {
 			return nil, mapError("list", dir, lerr)
+		}
+		if res == nil {
+			return &fs.ListResult{}, nil
 		}
 
 		items := make([]fs.ObjectInfo, 0, len(res.Contents)+len(res.CommonPrefixes))
@@ -716,6 +738,9 @@ func (d *Driver) DeleteDir(ctx context.Context, dir string, opts ...fs.DirOption
 		if lerr != nil {
 			return mapError("delete_dir", dir, lerr)
 		}
+		if res == nil {
+			break
+		}
 		keys := make([]string, 0, len(res.Contents))
 		for _, obj := range res.Contents {
 			keys = append(keys, obj.Key)
@@ -759,6 +784,9 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 	if srcLogical == "" || dstLogical == "" {
 		return fs.WrapPathError("copy_dir", src, fs.ErrInvalidPath)
 	}
+	if dstPrefix == srcPrefix || strings.HasPrefix(dstPrefix, srcPrefix) {
+		return fs.WrapPathError("copy_dir", dst, fs.ErrInvalidPath)
+	}
 
 	type copyTask struct {
 		srcKey string
@@ -772,6 +800,9 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		closeResponse(resp)
 		if lerr != nil {
 			return mapError("copy_dir", src, lerr)
+		}
+		if res == nil {
+			break
 		}
 		for _, obj := range res.Contents {
 			dstKey := dstPrefix + strings.TrimPrefix(obj.Key, srcPrefix)
@@ -817,10 +848,13 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 			if tk.size > d.maxSingleCopySize {
 				head, herr := d.client.Object.Head(ctx, tk.srcKey, nil)
 				closeResponse(head)
-				if herr != nil {
+				switch {
+				case herr != nil:
 					cerr = mapError("copy_dir", src, herr)
-				} else {
-					cerr = d.copyMultipart(ctx, "copy_dir", tk.srcKey, tk.dstKey, tk.size,
+				case head == nil || head.Response == nil:
+					cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+				default:
+					cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
 						head.Header.Get("Content-Type"),
 						head.Header.Get("Content-Disposition"),
 						head.Header.Get("Cache-Control"),
@@ -849,13 +883,26 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 }
 
 func (d *Driver) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {
+	srcClean, err := fs.CleanPath(src)
+	if err != nil || srcClean == "" {
+		return fs.WrapPathError("move_dir", src, fs.ErrInvalidPath)
+	}
+	dstClean, err := fs.CleanPath(dst)
+	if err != nil || dstClean == "" {
+		return fs.WrapPathError("move_dir", dst, fs.ErrInvalidPath)
+	}
+	if srcClean == dstClean {
+		info, serr := d.Stat(ctx, src)
+		if serr != nil {
+			return serr
+		}
+		if info == nil || !info.IsDir {
+			return fs.WrapPathError("move_dir", src, fs.ErrNotDir)
+		}
+		return nil
+	}
 	if err := d.CopyDir(ctx, src, dst, opts...); err != nil {
 		return err
-	}
-	srcClean, _ := fs.CleanPath(src)
-	dstClean, _ := fs.CleanPath(dst)
-	if srcClean == dstClean {
-		return nil
 	}
 	return d.DeleteDir(ctx, src, opts...)
 }
@@ -866,6 +913,9 @@ func (d *Driver) GetMetadata(ctx context.Context, p string) (fs.Metadata, error)
 	info, err := d.Stat(ctx, p)
 	if err != nil {
 		return nil, err
+	}
+	if info == nil {
+		return nil, fs.WrapPathError("get_metadata", p, fs.ErrNotFound)
 	}
 	if info.IsDir {
 		return nil, fs.WrapPathError("get_metadata", p, fs.ErrIsDir)
@@ -898,6 +948,9 @@ func (d *Driver) SetMetadata(ctx context.Context, p string, metadata fs.Metadata
 	if err != nil {
 		return mapError("set_metadata", p, err)
 	}
+	if head == nil || head.Response == nil {
+		return fs.WrapPathError("set_metadata", p, fs.ErrNotFound)
+	}
 
 	ct := head.Header.Get("Content-Type")
 	if o.ContentType != "" {
@@ -914,7 +967,7 @@ func (d *Driver) SetMetadata(ctx context.Context, p string, metadata fs.Metadata
 
 	size := headContentLength(head)
 	if size > d.maxSingleCopySize {
-		return d.copyMultipart(ctx, "set_metadata", key, key, size, ct, cd, cc, validated)
+		return d.copyMultipart(ctx, "set_metadata", p, key, key, size, ct, cd, cc, validated)
 	}
 
 	copyOpt := &cos.ObjectCopyOptions{

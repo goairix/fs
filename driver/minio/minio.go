@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -249,18 +250,27 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 			}
 			return io.NopCloser(bytes.NewReader(nil)), nil
 		}
-		end := int64(0)
-		if o.Range.Length > 0 {
-			end = o.Range.Offset + o.Range.Length - 1
-		}
-		if err = getOpts.SetRange(o.Range.Offset, end); err != nil {
-			return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
+		if o.Range.Length < 0 || o.Range.Offset > math.MaxInt64-o.Range.Length+1 {
+			// minio-go SetRange(0, 0) 会发 bytes=0-0（仅 1 字节），仅在 Offset > 0 时设开放末尾 Range
+			if o.Range.Offset > 0 {
+				if err = getOpts.SetRange(o.Range.Offset, 0); err != nil {
+					return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
+				}
+			}
+		} else {
+			end := o.Range.Offset + o.Range.Length - 1
+			if err = getOpts.SetRange(o.Range.Offset, end); err != nil {
+				return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
+			}
 		}
 	}
 
 	obj, err := d.client.GetObject(ctx, d.config.BucketName, key, getOpts)
 	if err != nil {
 		return nil, mapError("get", p, err)
+	}
+	if obj == nil {
+		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	// minio.GetObject 惰性发起 HTTP 请求，触发 Stat 确保在 Get 返回时就能暴露 NotFound/InvalidRange/IsDir
 	if _, serr := obj.Stat(); serr != nil {
@@ -284,12 +294,16 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 func (d *Driver) hasDir(ctx context.Context, backendKey string) (bool, error) {
 	prefix := strings.TrimRight(backendKey, "/") + "/"
 	listCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	ch := d.client.ListObjects(listCtx, d.config.BucketName, minio.ListObjectsOptions{
 		Prefix:    prefix,
 		Recursive: false,
 		MaxKeys:   1,
 	})
+	defer func() {
+		cancel()
+		for range ch {
+		}
+	}()
 	obj, ok := <-ch
 	if !ok {
 		return false, nil
@@ -451,7 +465,7 @@ func (d *Driver) DeleteBatch(ctx context.Context, paths []string) error {
 	return d.removeKeys(ctx, keys)
 }
 
-func (d *Driver) composeCopy(ctx context.Context, srcKey, dstKey string, totalSize int64, dstOpts minio.CopyDestOptions) error {
+func (d *Driver) composeCopy(ctx context.Context, srcKey string, totalSize int64, dstOpts minio.CopyDestOptions) error {
 	partSize := fs.ComputePartSize(defaultComposePartSize, totalSize)
 	var srcs []minio.CopySrcOptions
 	for offset := int64(0); offset < totalSize; offset += partSize {
@@ -469,6 +483,28 @@ func (d *Driver) composeCopy(ctx context.Context, srcKey, dstKey string, totalSi
 	}
 	_, err := d.client.ComposeObject(ctx, dstOpts, srcs...)
 	return err
+}
+
+func (d *Driver) buildComposeDestOpts(dstKey string, stat minio.ObjectInfo) minio.CopyDestOptions {
+	userMeta := make(map[string]string, len(stat.UserMetadata)+3)
+	for k, v := range stat.UserMetadata {
+		userMeta[k] = v
+	}
+	if stat.ContentType != "" {
+		userMeta["Content-Type"] = stat.ContentType
+	}
+	if cd := stat.Metadata.Get("Content-Disposition"); cd != "" {
+		userMeta["Content-Disposition"] = cd
+	}
+	if cc := stat.Metadata.Get("Cache-Control"); cc != "" {
+		userMeta["Cache-Control"] = cc
+	}
+	return minio.CopyDestOptions{
+		Bucket:          d.config.BucketName,
+		Object:          dstKey,
+		ReplaceMetadata: true,
+		UserMetadata:    userMeta,
+	}
 }
 
 func (d *Driver) Copy(ctx context.Context, src, dst string) error {
@@ -496,27 +532,11 @@ func (d *Driver) Copy(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return mapError("copy", src, err)
 	}
+	if srcKey == dstKey {
+		return nil
+	}
 	if stat.Size > d.maxSingleCopySize {
-		userMeta := make(map[string]string, len(stat.UserMetadata)+3)
-		for k, v := range stat.UserMetadata {
-			userMeta[k] = v
-		}
-		if stat.ContentType != "" {
-			userMeta["Content-Type"] = stat.ContentType
-		}
-		if cd := stat.Metadata.Get("Content-Disposition"); cd != "" {
-			userMeta["Content-Disposition"] = cd
-		}
-		if cc := stat.Metadata.Get("Cache-Control"); cc != "" {
-			userMeta["Cache-Control"] = cc
-		}
-		dstOpts := minio.CopyDestOptions{
-			Bucket:          d.config.BucketName,
-			Object:          dstKey,
-			ReplaceMetadata: true,
-			UserMetadata:    userMeta,
-		}
-		return mapError("copy", dst, d.composeCopy(ctx, srcKey, dstKey, stat.Size, dstOpts))
+		return mapError("copy", dst, d.composeCopy(ctx, srcKey, stat.Size, d.buildComposeDestOpts(dstKey, stat)))
 	}
 
 	_, err = d.client.CopyObject(ctx,
@@ -570,22 +590,26 @@ func (d *Driver) List(ctx context.Context, dir string, opts ...fs.ListOption) (*
 		return nil, fs.WrapPathError("list", dir, err)
 	}
 
-	// 使用可取消的子 context，达到 Limit+1 后立刻取消，避免 minio-go 后台 goroutine 泄漏
+	// 使用可取消的子 context，达到 Limit+1 后立刻取消并排空通道，确保 minio-go 后台 goroutine 必然退出
 	listCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	listOpts := minio.ListObjectsOptions{
 		Prefix:     prefix,
 		Recursive:  o.Recursive,
 		MaxKeys:    o.Limit + 1,
 		StartAfter: o.Cursor,
 	}
+	ch := d.client.ListObjects(listCtx, d.config.BucketName, listOpts)
+	defer func() {
+		cancel()
+		for range ch {
+		}
+	}()
 
 	items := make([]fs.ObjectInfo, 0, min(o.Limit, 64))
 	hasMore := false
 	lastKey := ""
 
-	for obj := range d.client.ListObjects(listCtx, d.config.BucketName, listOpts) {
+	for obj := range ch {
 		if obj.Err != nil {
 			if listCtx.Err() != nil && hasMore {
 				break
@@ -593,7 +617,7 @@ func (d *Driver) List(ctx context.Context, dir string, opts ...fs.ListOption) (*
 			return nil, mapError("list", dir, obj.Err)
 		}
 		k := obj.Key
-		if k == prefix {
+		if k == prefix || (o.Cursor != "" && k <= o.Cursor) {
 			continue
 		}
 		isDir := strings.HasSuffix(k, "/")
@@ -662,12 +686,17 @@ func (d *Driver) DeleteDir(ctx context.Context, dir string, opts ...fs.DirOption
 	}
 
 	listCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var keys []string
-	for obj := range d.client.ListObjects(listCtx, d.config.BucketName, minio.ListObjectsOptions{
+	ch := d.client.ListObjects(listCtx, d.config.BucketName, minio.ListObjectsOptions{
 		Prefix:    prefix,
 		Recursive: true,
-	}) {
+	})
+	defer func() {
+		cancel()
+		for range ch {
+		}
+	}()
+	var keys []string
+	for obj := range ch {
 		if obj.Err != nil {
 			return mapError("delete_dir", dir, obj.Err)
 		}
@@ -697,6 +726,9 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 	if srcLogical == "" || dstLogical == "" {
 		return fs.WrapPathError("copy_dir", src, fs.ErrInvalidPath)
 	}
+	if dstPrefix == srcPrefix || strings.HasPrefix(dstPrefix, srcPrefix) {
+		return fs.WrapPathError("copy_dir", dst, fs.ErrInvalidPath)
+	}
 
 	type copyTask struct {
 		srcKey string
@@ -704,12 +736,17 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		size   int64
 	}
 	listCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var tasks []copyTask
-	for obj := range d.client.ListObjects(listCtx, d.config.BucketName, minio.ListObjectsOptions{
+	ch := d.client.ListObjects(listCtx, d.config.BucketName, minio.ListObjectsOptions{
 		Prefix:    srcPrefix,
 		Recursive: true,
-	}) {
+	})
+	defer func() {
+		cancel()
+		for range ch {
+		}
+	}()
+	var tasks []copyTask
+	for obj := range ch {
 		if obj.Err != nil {
 			return mapError("copy_dir", src, obj.Err)
 		}
@@ -740,14 +777,25 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 				<-sem
 				wg.Done()
 			}()
-			_, cerr := d.client.CopyObject(ctx,
-				minio.CopyDestOptions{Bucket: d.config.BucketName, Object: tk.dstKey},
-				minio.CopySrcOptions{Bucket: d.config.BucketName, Object: tk.srcKey},
-			)
+			var cerr error
+			if tk.size > d.maxSingleCopySize {
+				stat, serr := d.client.StatObject(ctx, d.config.BucketName, tk.srcKey, minio.StatObjectOptions{})
+				if serr != nil {
+					cerr = mapError("copy_dir", src, serr)
+				} else {
+					cerr = mapError("copy_dir", dst, d.composeCopy(ctx, tk.srcKey, tk.size, d.buildComposeDestOpts(tk.dstKey, stat)))
+				}
+			} else {
+				_, cobjErr := d.client.CopyObject(ctx,
+					minio.CopyDestOptions{Bucket: d.config.BucketName, Object: tk.dstKey},
+					minio.CopySrcOptions{Bucket: d.config.BucketName, Object: tk.srcKey},
+				)
+				cerr = mapError("copy_dir", dst, cobjErr)
+			}
 			if cerr != nil {
 				errMu.Lock()
 				if firstErr == nil {
-					firstErr = mapError("copy_dir", dst, cerr)
+					firstErr = cerr
 				}
 				errMu.Unlock()
 			}
@@ -761,13 +809,26 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 }
 
 func (d *Driver) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {
+	srcClean, err := fs.CleanPath(src)
+	if err != nil || srcClean == "" {
+		return fs.WrapPathError("move_dir", src, fs.ErrInvalidPath)
+	}
+	dstClean, err := fs.CleanPath(dst)
+	if err != nil || dstClean == "" {
+		return fs.WrapPathError("move_dir", dst, fs.ErrInvalidPath)
+	}
+	if srcClean == dstClean {
+		info, serr := d.Stat(ctx, src)
+		if serr != nil {
+			return serr
+		}
+		if info == nil || !info.IsDir {
+			return fs.WrapPathError("move_dir", src, fs.ErrNotDir)
+		}
+		return nil
+	}
 	if err := d.CopyDir(ctx, src, dst, opts...); err != nil {
 		return err
-	}
-	srcClean, _ := fs.CleanPath(src)
-	dstClean, _ := fs.CleanPath(dst)
-	if srcClean == dstClean {
-		return nil
 	}
 	return d.DeleteDir(ctx, src, opts...)
 }
@@ -778,6 +839,9 @@ func (d *Driver) GetMetadata(ctx context.Context, p string) (fs.Metadata, error)
 	info, err := d.Stat(ctx, p)
 	if err != nil {
 		return nil, err
+	}
+	if info == nil {
+		return nil, fs.WrapPathError("get_metadata", p, fs.ErrNotFound)
 	}
 	if info.IsDir {
 		return nil, fs.WrapPathError("get_metadata", p, fs.ErrIsDir)
@@ -843,7 +907,7 @@ func (d *Driver) SetMetadata(ctx context.Context, p string, metadata fs.Metadata
 		UserMetadata:    userMeta,
 	}
 	if stat.Size > d.maxSingleCopySize {
-		return mapError("set_metadata", p, d.composeCopy(ctx, key, key, stat.Size, dstOpts))
+		return mapError("set_metadata", p, d.composeCopy(ctx, key, stat.Size, dstOpts))
 	}
 
 	_, err = d.client.CopyObject(ctx, dstOpts, minio.CopySrcOptions{

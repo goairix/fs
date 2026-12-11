@@ -93,6 +93,9 @@ func (d *Driver) SignGetURL(ctx context.Context, p string, opts ...fs.URLOption)
 	if err != nil {
 		return "", mapError("sign_get_url", p, err)
 	}
+	if u == nil {
+		return "", fs.WrapPathError("sign_get_url", p, fmt.Errorf("txcos: empty presign url"))
+	}
 	return replaceOriginWithCDN(u.String(), o.CDNDomain)
 }
 
@@ -134,6 +137,9 @@ func (d *Driver) SignPutURL(ctx context.Context, p string, opts ...fs.URLOption)
 	u, err := d.client.Object.GetPresignedURL(ctx, http.MethodPut, key, d.config.SecretID, d.config.SecretKey, o.Expires, presignOpt)
 	if err != nil {
 		return "", mapError("sign_put_url", p, err)
+	}
+	if u == nil {
+		return "", fs.WrapPathError("sign_put_url", p, fmt.Errorf("txcos: empty presign url"))
 	}
 	return u.String(), nil
 }

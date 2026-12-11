@@ -225,3 +225,32 @@ func TestLocalMultipartMD5ExternalTempDirAndNonBlockingMerge(t *testing.T) {
 		t.Fatal("Stat after Close succeeded, want error")
 	}
 }
+
+func TestLocalAbortMultipartWrongPathDoesNotAffectOwner(t *testing.T) {
+	ctx := context.Background()
+	d, err := local.New(local.Config{RootPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	up, _ := fs.AsMultipartUploader(d)
+	id, err := up.InitMultipart(ctx, "real/file.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = up.UploadPart(ctx, "real/file.bin", id, 1, strings.NewReader("abc"), 3); err != nil {
+		t.Fatal(err)
+	}
+	// 用错误路径调用 AbortMultipart 不应误删真实路径的分片任务
+	if err = up.AbortMultipart(ctx, "other/file.bin", id); err != nil {
+		t.Fatalf("AbortMultipart(wrong path): %v", err)
+	}
+	parts, err := up.ListParts(ctx, "real/file.bin", id)
+	if err != nil || len(parts) != 1 {
+		t.Fatalf("ListParts after wrong-path abort = (%+v, %v), want 1 part", parts, err)
+	}
+	if err = up.AbortMultipart(ctx, "real/file.bin", id); err != nil {
+		t.Fatalf("AbortMultipart(real path): %v", err)
+	}
+}

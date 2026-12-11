@@ -78,7 +78,7 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 	}
 
 	part1Data := firstBytes[:partSize]
-	peekByte := firstBytes[partSize:]
+	peek := [1]byte{firstBytes[partSize]}
 
 	uploader, ok := AsMultipartUploader(fsys)
 	if !ok {
@@ -123,6 +123,7 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 		partNum int
 		bufPtr  *[]byte
 		size    int
+		pooled  bool
 	}
 
 	jobs := make(chan partJob)
@@ -152,7 +153,7 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 			for job := range jobs {
 				buf := *job.bufPtr
 				part, uerr := uploader.UploadPart(partCtx, p, uploadID, job.partNum, bytes.NewReader(buf[:job.size]), int64(job.size))
-				if int64(len(buf)) == partSize {
+				if job.pooled {
 					pool.Put(job.bufPtr)
 				}
 				if uerr != nil {
@@ -171,15 +172,17 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 		case jobs <- job:
 			return true
 		case <-partCtx.Done():
-			pool.Put(job.bufPtr)
+			if job.pooled {
+				pool.Put(job.bufPtr)
+			}
 			return false
 		}
 	}
 
-	// 投递第 1 片
+	// 投递第 1 片（来自 firstBuf，不归还 sync.Pool）
 	p1 := part1Data
-	if dispatch(partJob{partNum: 1, bufPtr: &p1, size: len(part1Data)}) {
-		rest := io.MultiReader(bytes.NewReader(peekByte), r)
+	if dispatch(partJob{partNum: 1, bufPtr: &p1, size: len(part1Data), pooled: false}) {
+		rest := io.MultiReader(bytes.NewReader(peek[:]), r)
 		for partNum := 2; ; partNum++ {
 			if partNum > MaxMultipartParts {
 				recordErr(ErrTooLarge)
@@ -197,7 +200,7 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 				break
 			}
 			if rn > 0 {
-				if !dispatch(partJob{partNum: partNum, bufPtr: bufPtr, size: rn}) {
+				if !dispatch(partJob{partNum: partNum, bufPtr: bufPtr, size: rn, pooled: true}) {
 					break
 				}
 			} else {
