@@ -1,13 +1,18 @@
 package minio
 
 import (
-	"bytes"
 	"context"
 	"io"
 
 	"github.com/goairix/fs"
+	"github.com/goairix/fs/internal/sizedreader"
 	"github.com/minio/minio-go/v7"
 )
+
+// unknownSizePartSize bounds the per-part buffer minio-go allocates when the
+// object size is unknown; without it minio-go sizes parts for a 5 TiB object
+// (~550 MiB each). 16 MiB parts still allow objects up to ~156 GiB.
+const unknownSizePartSize = 16 << 20
 
 func (driver *minioFs) Uploader() fs.Uploader {
 	return driver
@@ -31,6 +36,9 @@ func (driver *minioFs) Upload(ctx context.Context, path string, reader io.Reader
 		}
 	}
 	putOpts := buildPutObjectOptions(o.ContentType, o.ContentDisposition, o.Metadata)
+	if size < 0 {
+		putOpts.PartSize = unknownSizePartSize
+	}
 	_, err := driver.client.PutObject(ctx, driver.config.BucketName, driver.path(path), reader, size, putOpts)
 	return err
 }
@@ -51,30 +59,12 @@ func (driver *minioFs) InitMultipartUpload(ctx context.Context, path string, opt
 
 func (driver *minioFs) UploadPart(ctx context.Context, path string, uploadID string, partNumber int, data io.Reader, opts ...fs.Option) (string, error) {
 	path = driver.path(path)
-	// 计算数据大小
-	var size int64
-	if seeker, ok := data.(io.Seeker); ok {
-		var err error
-		size, err = seeker.Seek(0, io.SeekEnd)
-		if err != nil {
-			return "", err
-		}
-		_, err = seeker.Seek(0, io.SeekStart)
-		if err != nil {
-			return "", err
-		}
-	} else {
-		// 如果无法获取大小，则先将数据读入内存
-		buf := new(bytes.Buffer)
-		var err error
-		size, err = io.Copy(buf, data)
-		if err != nil {
-			return "", err
-		}
-		data = buf
+	body, size, err := sizedreader.Resolve(data)
+	if err != nil {
+		return "", err
 	}
 
-	part, err := driver.core.PutObjectPart(ctx, driver.config.BucketName, path, uploadID, partNumber, data, size, minio.PutObjectPartOptions{})
+	part, err := driver.core.PutObjectPart(ctx, driver.config.BucketName, path, uploadID, partNumber, body, size, minio.PutObjectPartOptions{})
 	if err != nil {
 		return "", err
 	}

@@ -6,10 +6,10 @@ import (
 	"io"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/goairix/fs"
+	"github.com/goairix/fs/internal/sizedreader"
 )
 
 func (driver *s3Fs) Uploader() fs.Uploader {
@@ -21,24 +21,20 @@ func (driver *s3Fs) Upload(ctx context.Context, path string, reader io.Reader, o
 	for _, opt := range opts {
 		opt(o)
 	}
+	body, size, err := sizedreader.Resolve(reader)
+	if err != nil {
+		return err
+	}
 	input := buildPutObjectInput(
 		driver.config.BucketName,
 		driver.path(path),
-		reader,
+		body,
 		o.ContentType,
 		o.ContentDisposition,
 		o.Metadata,
 	)
-	var apiOpts []func(*s3.Options)
-	if _, ok := reader.(io.ReadSeeker); !ok {
-		apiOpts = append(apiOpts,
-			func(o *s3.Options) {
-				o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
-			},
-			s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),
-		)
-	}
-	_, err := driver.client.PutObject(ctx, input, apiOpts...)
+	input.ContentLength = aws.Int64(size)
+	_, err = driver.client.PutObject(ctx, input)
 	return err
 }
 
@@ -78,23 +74,19 @@ func (driver *s3Fs) InitMultipartUpload(ctx context.Context, path string, opts .
 
 func (driver *s3Fs) UploadPart(ctx context.Context, path string, uploadID string, partNumber int, data io.Reader, opts ...fs.Option) (string, error) {
 	path = driver.path(path)
+	body, size, err := sizedreader.Resolve(data)
+	if err != nil {
+		return "", err
+	}
 	input := &s3.UploadPartInput{
-		Bucket:     aws.String(driver.config.BucketName),
-		Key:        aws.String(path),
-		PartNumber: aws.Int32(int32(partNumber)),
-		UploadId:   aws.String(uploadID),
-		Body:       data,
+		Bucket:        aws.String(driver.config.BucketName),
+		Key:           aws.String(path),
+		PartNumber:    aws.Int32(int32(partNumber)),
+		UploadId:      aws.String(uploadID),
+		Body:          body,
+		ContentLength: aws.Int64(size),
 	}
-	var apiOpts []func(*s3.Options)
-	if _, ok := data.(io.ReadSeeker); !ok {
-		apiOpts = append(apiOpts,
-			func(o *s3.Options) {
-				o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
-			},
-			s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware),
-		)
-	}
-	output, err := driver.client.UploadPart(ctx, input, apiOpts...)
+	output, err := driver.client.UploadPart(ctx, input)
 	if err != nil {
 		return "", err
 	}

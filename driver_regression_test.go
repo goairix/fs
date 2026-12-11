@@ -49,6 +49,17 @@ func firstNonEmptyHeader(h http.Header, keys ...string) string {
 	return ""
 }
 
+// requireContentLength fails when a request body is sent without an exact
+// Content-Length. AWS S3 and most S3-compatible services reject chunked
+// uploads (501 NotImplemented / 411 MissingContentLength).
+func requireContentLength(t *testing.T, req *http.Request, body []byte) {
+	t.Helper()
+	if len(req.TransferEncoding) > 0 || req.ContentLength != int64(len(body)) {
+		t.Errorf("%s %s: Content-Length=%d Transfer-Encoding=%v, want exact length %d",
+			req.Method, req.URL.Path, req.ContentLength, req.TransferEncoding, len(body))
+	}
+}
+
 func decodeAWSChunked(req *http.Request, raw []byte) string {
 	if req.Header.Get("X-Amz-Content-Sha256") != "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
 		return string(raw)
@@ -182,6 +193,7 @@ func TestCloudOpenFileReadWriteSemantics(t *testing.T) {
 					putCalls++
 					lastPutPath = req.URL.Path
 					b, _ := io.ReadAll(req.Body)
+					requireContentLength(t, req, b)
 					lastPutBody = decodeAWSChunked(req, b)
 					resp := multipartResponse(req, 200, "")
 					resp.Header.Set("ETag", `"etag-1"`)
@@ -277,6 +289,7 @@ func TestCloudStreamingUploadAndInitMultipartMetadata(t *testing.T) {
 				}
 				if req.Method == http.MethodPut {
 					b, _ := io.ReadAll(req.Body)
+					requireContentLength(t, req, b)
 					gotBody = decodeAWSChunked(req, b)
 					if ct := req.Header.Get("Content-Type"); ct != "" {
 						gotCT = ct

@@ -1,16 +1,14 @@
 package txcos
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/goairix/fs"
+	"github.com/goairix/fs/internal/sizedreader"
 	"github.com/tencentyun/cos-go-sdk-v5"
 )
 
@@ -33,34 +31,14 @@ func (driver *cosFs) Upload(ctx context.Context, path string, reader io.Reader, 
 		}
 	}
 
-	// COS SDK 需要已知长度的 Reader；对 *os.File 等原生类型和 io.Seeker 直接流式传输，
-	// 仅对无法获取长度的普通 io.Reader 回退到内存缓冲。
-	switch r := reader.(type) {
-	case *os.File, *bytes.Reader, *bytes.Buffer, *strings.Reader, *io.LimitedReader:
-	default:
-		if seeker, ok := r.(io.Seeker); ok {
-			cur, err := seeker.Seek(0, io.SeekCurrent)
-			if err == nil {
-				if end, err := seeker.Seek(0, io.SeekEnd); err == nil {
-					if _, err = seeker.Seek(cur, io.SeekStart); err == nil {
-						if size := end - cur; size > 0 {
-							opt.ContentLength = size
-						} else {
-							reader = bytes.NewReader(nil)
-						}
-						break
-					}
-				}
-			}
-		}
-		var buf bytes.Buffer
-		if _, err := io.Copy(&buf, reader); err != nil {
-			return err
-		}
-		reader = bytes.NewReader(buf.Bytes())
+	// COS SDK 需要已知长度：可 seek 的 Reader 直接流式传输，其余回退到内存缓冲。
+	body, size, err := sizedreader.Resolve(reader)
+	if err != nil {
+		return err
 	}
+	opt.ContentLength = size
 
-	_, err := driver.client.Object.Put(ctx, driver.path(path), reader, opt)
+	_, err = driver.client.Object.Put(ctx, driver.path(path), body, opt)
 	return err
 }
 
@@ -89,7 +67,11 @@ func (driver *cosFs) InitMultipartUpload(ctx context.Context, path string, opts 
 
 func (driver *cosFs) UploadPart(ctx context.Context, path string, uploadID string, partNumber int, data io.Reader, opts ...fs.Option) (string, error) {
 	path = driver.path(path)
-	res, err := driver.client.Object.UploadPart(ctx, path, uploadID, partNumber, data, nil)
+	body, size, err := sizedreader.Resolve(data)
+	if err != nil {
+		return "", err
+	}
+	res, err := driver.client.Object.UploadPart(ctx, path, uploadID, partNumber, body, &cos.ObjectUploadPartOptions{ContentLength: size})
 	if err != nil {
 		return "", err
 	}

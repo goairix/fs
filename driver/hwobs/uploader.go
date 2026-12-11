@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/goairix/fs"
+	"github.com/goairix/fs/internal/sizedreader"
 	"github.com/huaweicloud/huaweicloud-sdk-go-obs/obs"
 )
 
@@ -21,15 +22,20 @@ func (driver *obsFs) Upload(ctx context.Context, path string, reader io.Reader, 
 	for _, opt := range opts {
 		opt(o)
 	}
+	body, size, err := sizedreader.Resolve(reader)
+	if err != nil {
+		return err
+	}
 	input := buildPutObjectInput(
 		driver.config.BucketName,
 		driver.path(path),
-		reader,
+		body,
 		o.ContentType,
 		o.ContentDisposition,
 		o.Metadata,
 	)
-	_, err := driver.client.PutObject(input)
+	input.ContentLength = size
+	_, err = driver.client.PutObject(input)
 	return err
 }
 
@@ -66,12 +72,20 @@ func (driver *obsFs) InitMultipartUpload(ctx context.Context, path string, opts 
 
 func (driver *obsFs) UploadPart(ctx context.Context, path string, uploadID string, partNumber int, data io.Reader, opts ...fs.Option) (string, error) {
 	path = driver.path(path)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	body, size, err := sizedreader.Resolve(data)
+	if err != nil {
+		return "", err
+	}
 	input := &obs.UploadPartInput{
 		Bucket:     driver.config.BucketName,
 		Key:        path,
 		PartNumber: partNumber,
 		UploadId:   uploadID,
-		Body:       data,
+		Body:       body,
+		PartSize:   size,
 	}
 	output, err := driver.client.UploadPart(input)
 	if err != nil {
