@@ -1,118 +1,154 @@
 package local
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/goairix/fs/v2"
 )
 
-// MultipartStorage 本地文件驱动分片上传状态存储器
+// PartState 描述本地驱动中单个已上传分片的元数据。
+type PartState struct {
+	File string `json:"file"` // 相对于 TempDir 的文件名（不暴露服务器绝对路径）
+	ETag string `json:"etag"` // 分片内容十六进制 MD5
+	Size int64  `json:"size"`
+}
+
+// MultipartState 描述一次本地分片上传的持久化状态。
+type MultipartState struct {
+	Path       string            `json:"path"`        // 逻辑路径（不含 SubPath）
+	UploadID   string            `json:"upload_id"`   // 上传任务 ID
+	Parts      map[int]PartState `json:"parts"`       // partNumber -> PartState
+	CreateTime time.Time         `json:"create_time"` // 创建时间
+}
+
+// MultipartStorage 本地驱动分片状态存储器接口（调用方可自行对接 Redis/数据库等）。
 type MultipartStorage interface {
-	// Save 保存分片上传状态
-	Save(upload *MultipartUpload) error
-	// Get 获取分片上传状态
-	Get(uploadID string) (*MultipartUpload, error)
-	// Delete 删除分片上传状态
-	Delete(uploadID string) error
-	// List 列出所有未完成的分片上传
-	List() ([]*MultipartUpload, error)
+	Save(ctx context.Context, upload *MultipartState) error
+	Get(ctx context.Context, uploadID string) (*MultipartState, error) // 不存在时应返回 fs.ErrNotFound
+	Delete(ctx context.Context, uploadID string) error
+	List(ctx context.Context) ([]*MultipartState, error)
 }
 
-// FileMultipartStorage 文件系统实现的状态存储
+// FileMultipartStorage 基于本地文件的默认原子分片状态存储实现。
 type FileMultipartStorage struct {
-	storageDir string // 状态文件存储目录
+	storageDir string
 }
 
+// NewFileMultipartStorage 创建文件状态存储器，若目录不存在则自动创建。
 func NewFileMultipartStorage(storageDir string) (*FileMultipartStorage, error) {
+	if storageDir == "" {
+		return nil, fmt.Errorf("local: empty multipart storage directory: %w", fs.ErrInvalidArgument)
+	}
 	if err := os.MkdirAll(storageDir, 0755); err != nil {
 		return nil, err
 	}
 	return &FileMultipartStorage{storageDir: storageDir}, nil
 }
 
-func (s *FileMultipartStorage) getFilePath(uploadID string) (string, error) {
-	if uploadID == "" || strings.ContainsAny(uploadID, `/\`) || strings.Contains(uploadID, "..") {
-		return "", fmt.Errorf("invalid upload ID %q", uploadID)
+func (s *FileMultipartStorage) filePath(uploadID string) (string, error) {
+	if uploadID == "" || strings.ContainsAny(uploadID, `/\`) || strings.Contains(uploadID, "..") || strings.ContainsRune(uploadID, 0) {
+		return "", fmt.Errorf("local: invalid upload ID %q: %w", uploadID, fs.ErrInvalidArgument)
 	}
 	return filepath.Join(s.storageDir, uploadID+".json"), nil
 }
 
-func (s *FileMultipartStorage) Save(upload *MultipartUpload) error {
+func (s *FileMultipartStorage) Save(ctx context.Context, upload *MultipartState) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if upload == nil {
-		return fmt.Errorf("missing multipart upload")
+		return fmt.Errorf("local: nil multipart state: %w", fs.ErrInvalidArgument)
 	}
-	target, err := s.getFilePath(upload.UploadID)
+	target, err := s.filePath(upload.UploadID)
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(*upload)
+	data, err := json.Marshal(upload)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.storageDir, ".multipart-*.tmp")
+	tmp, err := os.CreateTemp(s.storageDir, ".state-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
+	if _, err = tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	if err = tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	if err = os.Rename(tmpName, target); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
 	return nil
 }
 
-func (s *FileMultipartStorage) Get(uploadID string) (*MultipartUpload, error) {
-	target, err := s.getFilePath(uploadID)
+func (s *FileMultipartStorage) Get(ctx context.Context, uploadID string) (*MultipartState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	target, err := s.filePath(uploadID)
 	if err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(target)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("upload ID not found")
+			return nil, fmt.Errorf("local: upload %q: %w", uploadID, fs.ErrNotFound)
 		}
 		return nil, err
 	}
-
-	upload := &MultipartUpload{}
-	if err := json.Unmarshal(data, upload); err != nil {
+	var state MultipartState
+	if err = json.Unmarshal(data, &state); err != nil {
 		return nil, err
 	}
-	return upload, nil
+	return &state, nil
 }
 
-func (s *FileMultipartStorage) Delete(uploadID string) error {
-	target, err := s.getFilePath(uploadID)
+func (s *FileMultipartStorage) Delete(ctx context.Context, uploadID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target, err := s.filePath(uploadID)
 	if err != nil {
 		return err
 	}
-	return os.Remove(target)
+	if err = os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
-func (s *FileMultipartStorage) List() ([]*MultipartUpload, error) {
-	files, err := os.ReadDir(s.storageDir)
-	if err != nil {
+func (s *FileMultipartStorage) List(ctx context.Context) ([]*MultipartState, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	var uploads []*MultipartUpload
-	for _, file := range files {
-		if !file.IsDir() && strings.HasSuffix(file.Name(), ".json") {
-			uploadID := strings.TrimSuffix(file.Name(), ".json")
-			if upload, err := s.Get(uploadID); err == nil {
-				uploads = append(uploads, upload)
-			}
+	entries, err := os.ReadDir(s.storageDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var uploads []*MultipartState
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		if state, gerr := s.Get(ctx, id); gerr == nil {
+			uploads = append(uploads, state)
 		}
 	}
 	return uploads, nil

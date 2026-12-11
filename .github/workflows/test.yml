@@ -1,0 +1,99 @@
+name: Test
+
+on:
+  push:
+    branches: [main, v2]
+  pull_request:
+
+jobs:
+  root:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify zero third-party dependencies in root module
+        run: |
+          if grep -q '^require' go.mod; then
+            echo "root go.mod must not have any external require"
+            exit 1
+          fi
+      - name: Vet and test root module
+        run: |
+          GOWORK=off go vet ./...
+          GOWORK=off go test -count=1 -race ./...
+
+  drivers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start MinIO container
+        run: |
+          docker run -d --name minio --user root -p 9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin \
+            -e MINIO_ROOT_PASSWORD=minioadmin \
+            alpine/minio:RELEASE.2025-10-15T17-29-55Z server /data
+          n=0
+          while [ "$n" -lt 30 ]; do
+            if curl -sf http://127.0.0.1:9000/minio/health/live; then
+              exit 0
+            fi
+            n=$((n + 1))
+            sleep 1
+          done
+          echo "MinIO failed to become ready"
+          docker logs minio
+          exit 1
+      - name: Configure Go workspace for multi-module testing
+        run: |
+          go work init .
+          fs_ver="$(awk '/github\.com\/goairix\/fs\/v2[[:space:]]+/ { print $NF; exit }' driver/s3/go.mod)"
+          if [ -n "$fs_ver" ]; then
+            go work edit -replace "github.com/goairix/fs/v2@${fs_ver}=."
+          fi
+          for mod in driver/*/go.mod; do
+            dir=$(dirname "$mod")
+            go work use "./$dir"
+            name=$(basename "$dir")
+            if [ -f examples/go.mod ]; then
+              drv_ver="$(awk -v m="github.com/goairix/fs/driver/${name}/v2" '$1 == m { print $2; exit }' examples/go.mod)"
+              if [ -n "$drv_ver" ]; then
+                go work edit -replace "github.com/goairix/fs/driver/${name}/v2@${drv_ver}=./$dir"
+              fi
+            fi
+          done
+          if [ -f examples/go.mod ]; then
+            go work use ./examples
+          fi
+      - name: Vet and test driver modules
+        env:
+          FS_IT_MINIO: "1"
+          FS_IT_MINIO_ENDPOINT: "http://127.0.0.1:9000"
+          FS_IT_MINIO_ACCESS_KEY: "minioadmin"
+          FS_IT_MINIO_SECRET_KEY: "minioadmin"
+        run: |
+          for mod in driver/*/go.mod; do
+            dir=$(dirname "$mod")
+            echo "=== Testing $dir ==="
+            (cd "$dir" && go vet ./... && go test -count=1 -race ./...)
+          done
+          if [ -f examples/go.mod ]; then
+            echo "=== Building examples ==="
+            (cd examples && go build ./...)
+          fi
+
+  release-workflow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test release script
+        run: bash .github/scripts/release_test.sh
+      - name: Lint GitHub Actions workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@latest

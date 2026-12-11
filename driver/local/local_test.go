@@ -1,279 +1,283 @@
-package local
+package local_test
 
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
+	"time"
 
-	"github.com/goairix/fs"
+	"github.com/goairix/fs/v2"
+	"github.com/goairix/fs/v2/driver/local"
+	"github.com/goairix/fs/v2/fstest"
 )
 
-func TestNewReturnsStorageError(t *testing.T) {
-	fileAsRoot := filepath.Join(t.TempDir(), "not-a-dir")
-	if err := os.WriteFile(fileAsRoot, []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := New(Config{RootPath: fileAsRoot}); err == nil {
-		t.Fatal("expected error when RootPath is a regular file")
-	}
-	if _, err := New(Config{RootPath: t.TempDir(), SubPath: "../outside"}); err == nil {
-		t.Fatal("expected error when SubPath escapes RootPath")
-	}
+func TestLocalConformance(t *testing.T) {
+	fstest.Run(
+		t,
+		func(t *testing.T) fs.FS {
+			d, err := local.New(local.Config{
+				RootPath: t.TempDir(),
+				BaseURL:  "https://files.example.com/static",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = d.Close() })
+			return d
+		},
+		fstest.WithMinPartSize(1),
+		fstest.WithSubPathCheck(func(t *testing.T, subPath string) fs.FS {
+			d, err := local.New(local.Config{
+				RootPath: t.TempDir(),
+				SubPath:  subPath,
+				BaseURL:  "https://files.example.com/static",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = d.Close() })
+			return d
+		}),
+	)
 }
 
-func TestLocalBasicOperationsAndSubPath(t *testing.T) {
+func TestLocalSymlinkEscapeAndInternalDirHidden(t *testing.T) {
 	ctx := context.Background()
-	root := t.TempDir()
-	driver, err := New(Config{RootPath: root, SubPath: "/tenant/"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := driver.MakeDir(ctx, "docs", 0755); err != nil {
-		t.Fatal(err)
-	}
-	w, err := driver.Create(ctx, "docs/hello.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte("hello world")); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify file lives under root/tenant/docs/hello.txt
-	if _, err := os.Stat(filepath.Join(root, "tenant", "docs", "hello.txt")); err != nil {
-		t.Fatalf("expected file under SubPath: %v", err)
-	}
-
-	// Small text file MIME detection must use actual bytes read, not zero-padded 512 bytes.
-	mimeType, err := driver.GetMimeType(ctx, "docs/hello.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(mimeType, "text/plain") {
-		t.Fatalf("GetMimeType = %q, want text/plain*", mimeType)
-	}
-
-	// Copy / Move / Dir ops
-	if err := driver.Copy(ctx, "docs/hello.txt", "docs/copy.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := driver.CopyDir(ctx, "docs", "docs_bak"); err != nil {
-		t.Fatal(err)
-	}
-	if err := driver.RenameDir(ctx, "docs_bak", "docs_renamed"); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := driver.List(ctx, "docs_renamed")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 2 {
-		t.Fatalf("List len = %d, want 2", len(entries))
-	}
-}
-
-func TestLocalPathTraversalRejected(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	outsideFile := filepath.Join(root, "secret.txt")
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
 	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0644); err != nil {
 		t.Fatal(err)
 	}
 
-	driver, err := New(Config{RootPath: root, SubPath: "sandbox"})
+	rootDir := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(rootDir, "escape")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	d, err := local.New(local.Config{RootPath: rootDir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := driver.MakeDir(ctx, "", 0755); err != nil {
-		t.Fatal(err)
-	}
+	defer func() { _ = d.Close() }()
 
-	escapes := []string{"../secret.txt", "a/../../secret.txt", "../outside"}
-	for _, p := range escapes {
-		if _, err := driver.Open(ctx, p); err == nil {
-			t.Errorf("Open(%q) succeeded, want error", p)
-		}
-		if _, err := driver.Create(ctx, p); err == nil {
-			t.Errorf("Create(%q) succeeded, want error", p)
-		}
-		if err := driver.Remove(ctx, p); err == nil {
-			t.Errorf("Remove(%q) succeeded, want error", p)
-		}
-		if err := driver.Uploader().Upload(ctx, p, strings.NewReader("x")); err == nil {
-			t.Errorf("Upload(%q) succeeded, want error", p)
-		}
-		if _, err := driver.Uploader().InitMultipartUpload(ctx, p); err == nil {
-			t.Errorf("InitMultipartUpload(%q) succeeded, want error", p)
-		}
+	// Symlink escape attempts must fail and leave outside file untouched.
+	if _, err = d.Get(ctx, "escape/secret.txt"); err == nil {
+		t.Fatal("Get through symlink succeeded, want error")
 	}
-
-	// Ensure outside file was untouched.
+	if err = d.Put(ctx, "escape/pwn.txt", strings.NewReader("bad")); err == nil {
+		t.Fatal("Put through symlink succeeded, want error")
+	}
+	if _, err = d.Stat(ctx, "escape/secret.txt"); err == nil {
+		t.Fatal("Stat through symlink succeeded, want error")
+	}
+	if err = d.Delete(ctx, "escape/secret.txt"); err == nil {
+		t.Fatal("Delete through symlink succeeded, want error")
+	}
 	data, err := os.ReadFile(outsideFile)
 	if err != nil || string(data) != "top-secret" {
-		t.Fatalf("outside file modified or missing: data=%q err=%v", data, err)
+		t.Fatalf("outside file altered: data=%q err=%v", data, err)
+	}
+
+	// Internal .fs directory must be hidden from List("") and rejected in user paths.
+	if err = d.Put(ctx, ".fs/hijack", strings.NewReader("x")); !errors.Is(err, fs.ErrInvalidPath) {
+		t.Fatalf("Put(.fs/hijack) err = %v, want ErrInvalidPath", err)
+	}
+	if err = d.Put(ctx, "visible.txt", strings.NewReader("ok")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := d.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range res.Items {
+		if item.Path == ".fs" || strings.HasPrefix(item.Path, ".fs/") {
+			t.Fatalf("List('') exposed internal dir: %+v", item)
+		}
 	}
 }
 
-func TestLocalMultipartConcurrentAndResume(t *testing.T) {
+func TestLocalCapabilitiesAndURLResolverToggle(t *testing.T) {
+	dNoURL, err := local.New(local.Config{RootPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dNoURL.Close() }()
+
+	if _, ok := fs.AsURLResolver(dNoURL); ok {
+		t.Fatal("local without BaseURL must not implement URLResolver")
+	}
+	if _, ok := fs.AsURLSigner(dNoURL); ok {
+		t.Fatal("local must not implement URLSigner")
+	}
+	if _, ok := fs.AsMetadataUpdater(dNoURL); ok {
+		t.Fatal("local must not implement MetadataUpdater")
+	}
+	if _, ok := fs.AsNativeFileFS(dNoURL); !ok {
+		t.Fatal("local must implement NativeFileFS")
+	}
+
+	dWithURL, err := local.New(local.Config{RootPath: t.TempDir(), BaseURL: "https://files.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dWithURL.Close() }()
+	if _, ok := fs.AsURLResolver(dWithURL); !ok {
+		t.Fatal("local with BaseURL must implement URLResolver")
+	}
+}
+
+func TestLocalMultipartMD5ExternalTempDirAndNonBlockingMerge(t *testing.T) {
 	ctx := context.Background()
-	driver, err := New(Config{RootPath: t.TempDir(), SubPath: "tenant"})
+	rootDir := t.TempDir()
+	externalTemp := t.TempDir() // simulates separate mount / disk
+
+	d, err := local.New(local.Config{
+		RootPath: rootDir,
+		TempDir:  externalTemp,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	uploader := driver.Uploader()
+	defer func() { _ = d.Close() }()
 
-	uploadID, err := uploader.InitMultipartUpload(ctx, "uploads/archive.bin")
+	up, ok := fs.AsMultipartUploader(d)
+	if !ok {
+		t.Fatal("local must implement MultipartUploader")
+	}
+
+	// Verify part ETag is hex MD5 (not a file path) and completes with 0644 perms from external TempDir.
+	id, err := up.InitMultipart(ctx, "merged/file.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
+	payload := bytes.Repeat([]byte("M"), 16<<20) // 16 MiB
+	wantSum := md5.Sum(payload)
+	wantETag := hex.EncodeToString(wantSum[:])
 
-	uploads, err := uploader.ListMultipartUploads(ctx, fs.WithMultipartPrefix("uploads/"))
-	if err != nil || len(uploads) != 1 {
-		t.Fatalf("ListMultipartUploads = %v, err=%v", uploads, err)
-	}
-	if uploads[0].CreateTime.IsZero() {
-		t.Fatal("CreateTime should be set on InitMultipartUpload")
-	}
-
-	const totalParts = 8
-	var wg sync.WaitGroup
-	etags := make([]string, totalParts)
-	errs := make([]error, totalParts)
-
-	for i := 1; i <= totalParts; i++ {
-		wg.Add(1)
-		go func(partNum int) {
-			defer wg.Done()
-			payload := fmt.Sprintf("part-%02d|", partNum)
-			etag, err := uploader.UploadPart(ctx, "uploads/archive.bin", uploadID, partNum, strings.NewReader(payload))
-			etags[partNum-1] = etag
-			errs[partNum-1] = err
-		}(i)
-	}
-	wg.Wait()
-
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("part %d failed: %v", i+1, err)
-		}
-	}
-
-	// ListUploadedParts must not panic and must return all parts sorted 1..totalParts.
-	listed, err := uploader.ListUploadedParts(ctx, "uploads/archive.bin", uploadID)
+	part, err := up.UploadPart(ctx, "merged/file.bin", id, 1, bytes.NewReader(payload), int64(len(payload)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed) != totalParts {
-		t.Fatalf("len(listed) = %d, want %d", len(listed), totalParts)
-	}
-	for i, part := range listed {
-		wantNum := i + 1
-		if part.PartNumber != wantNum {
-			t.Fatalf("listed[%d].PartNumber = %d, want %d", i, part.PartNumber, wantNum)
-		}
-		if part.Size != int64(len(fmt.Sprintf("part-%02d|", wantNum))) {
-			t.Fatalf("listed[%d].Size = %d", i, part.Size)
-		}
-		if part.ETag == "" {
-			t.Fatalf("listed[%d].ETag is empty", i)
-		}
+	if part.ETag != wantETag {
+		t.Fatalf("part.ETag = %q, want MD5 %q", part.ETag, wantETag)
 	}
 
-	// Failed CompleteMultipartUpload must preserve upload state for retry.
-	badParts := append([]fs.MultipartPart{}, listed...)
-	badParts = append(badParts, fs.MultipartPart{PartNumber: 99, ETag: "missing"})
-	if err := uploader.CompleteMultipartUpload(ctx, "uploads/archive.bin", uploadID, badParts); err == nil {
-		t.Fatal("expected error for missing part 99")
-	}
-
-	// Retry with valid parts should succeed and preserve 0644 permissions (not 0600).
-	if err := uploader.CompleteMultipartUpload(ctx, "uploads/archive.bin", uploadID, listed); err != nil {
-		t.Fatalf("retry CompleteMultipartUpload failed: %v", err)
-	}
-	statInfo, err := driver.Stat(ctx, "uploads/archive.bin")
+	// Start a second upload concurrently while CompleteMultipart runs.
+	id2, err := up.InitMultipart(ctx, "other/small.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if statInfo.Mode().Perm() != 0644 {
-		t.Fatalf("completed file mode = %o, want 0644", statInfo.Mode().Perm())
-	}
+	doneComplete := make(chan error, 1)
+	go func() {
+		doneComplete <- up.CompleteMultipart(ctx, "merged/file.bin", id, []fs.MultipartPart{part})
+	}()
 
-	r, err := driver.Open(ctx, "uploads/archive.bin")
+	start := time.Now()
+	if _, err = up.UploadPart(ctx, "other/small.bin", id2, 1, strings.NewReader("hi"), 2); err != nil {
+		t.Fatalf("concurrent UploadPart failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("concurrent UploadPart took %v, expected < 1s", elapsed)
+	}
+	if err = <-doneComplete; err != nil {
+		t.Fatalf("CompleteMultipart failed: %v", err)
+	}
+	_ = up.AbortMultipart(ctx, "other/small.bin", id2)
+
+	info, err := d.Stat(ctx, "merged/file.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = r.Close() }()
-	got, err := io.ReadAll(r)
+	if info.Mode.Perm() != 0644 {
+		t.Fatalf("completed file mode = %o, want 0644", info.Mode.Perm())
+	}
+
+	// NativeFileFS OpenFile check
+	native, _ := fs.AsNativeFileFS(d)
+	f, err := native.OpenFile(ctx, "native.txt", os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	var want bytes.Buffer
-	for i := 1; i <= totalParts; i++ {
-		fmt.Fprintf(&want, "part-%02d|", i)
-	}
-	if !bytes.Equal(got, want.Bytes()) {
-		t.Fatalf("merged content = %q, want %q", got, want.String())
-	}
-
-	// Upload record and temp files must be cleaned up.
-	remaining, err := uploader.ListMultipartUploads(ctx)
-	if err != nil {
+	if _, err = f.Write([]byte("native-ok")); err != nil {
 		t.Fatal(err)
 	}
-	if len(remaining) != 0 {
-		t.Fatalf("remaining uploads = %v, want empty", remaining)
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
 	}
-	for _, etag := range etags {
-		if _, err := os.Stat(etag); !os.IsNotExist(err) {
-			t.Errorf("temp part file %s still exists", etag)
-		}
+	readBack, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil || string(readBack) != "native-ok" {
+		t.Fatalf("native read = (%q, %v)", readBack, err)
+	}
+
+	// Close makes subsequent operations fail.
+	if err = d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.Stat(ctx, "merged/file.bin"); err == nil {
+		t.Fatal("Stat after Close succeeded, want error")
 	}
 }
 
-func TestLocalMultipartAbortCleansTempFiles(t *testing.T) {
+func TestLocalAbortMultipartWrongPathDoesNotAffectOwner(t *testing.T) {
 	ctx := context.Background()
-	driver, err := New(Config{RootPath: t.TempDir()})
+	d, err := local.New(local.Config{RootPath: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	uploader := driver.Uploader()
+	defer func() { _ = d.Close() }()
 
-	uploadID, err := uploader.InitMultipartUpload(ctx, "cancel.bin")
+	up, _ := fs.AsMultipartUploader(d)
+	id, err := up.InitMultipart(ctx, "real/file.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tempPath, err := uploader.UploadPart(ctx, "cancel.bin", uploadID, 1, strings.NewReader("abc"))
-	if err != nil {
+	if _, err = up.UploadPart(ctx, "real/file.bin", id, 1, strings.NewReader("abc"), 3); err != nil {
 		t.Fatal(err)
 	}
-	if err := uploader.AbortMultipartUpload(ctx, "cancel.bin", uploadID); err != nil {
-		t.Fatal(err)
+	// 用错误路径调用 AbortMultipart 不应误删真实路径的分片任务
+	if err = up.AbortMultipart(ctx, "other/file.bin", id); err != nil {
+		t.Fatalf("AbortMultipart(wrong path): %v", err)
 	}
-	if _, err := os.Stat(tempPath); !os.IsNotExist(err) {
-		t.Fatalf("temp file %s still exists after abort", tempPath)
+	parts, err := up.ListParts(ctx, "real/file.bin", id)
+	if err != nil || len(parts) != 1 {
+		t.Fatalf("ListParts after wrong-path abort = (%+v, %v), want 1 part", parts, err)
+	}
+	if err = up.AbortMultipart(ctx, "real/file.bin", id); err != nil {
+		t.Fatalf("AbortMultipart(real path): %v", err)
 	}
 }
 
-func TestFileMultipartStorageRejectsInvalidUploadID(t *testing.T) {
-	storage, err := NewFileMultipartStorage(t.TempDir())
+func TestLocalListClipsBackingArray(t *testing.T) {
+	ctx := context.Background()
+	d, err := local.New(local.Config{RootPath: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.Save(&MultipartUpload{UploadID: "../escape"}); err == nil {
-		t.Fatal("expected error for invalid upload ID")
+	defer func() { _ = d.Close() }()
+
+	for i := range 20 {
+		name := fmt.Sprintf("item_%02d.txt", i)
+		if err = d.Put(ctx, name, strings.NewReader("x")); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := storage.Get("../escape"); err == nil {
-		t.Fatal("expected error for invalid upload ID")
+	res, err := d.List(ctx, "", fs.WithLimit(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.HasMore || len(res.Items) != 3 {
+		t.Fatalf("unexpected ListResult: %+v", res)
+	}
+	if cap(res.Items) != 3 {
+		t.Fatalf("List pinned backing array: cap=%d, want 3", cap(res.Items))
 	}
 }

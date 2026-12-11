@@ -1,480 +1,186 @@
-# Go FileSystem
+# fs
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/goairix/fs.svg)](https://pkg.go.dev/github.com/goairix/fs)
-[![Go Report Card](https://goreportcard.com/badge/github.com/goairix/fs)](https://goreportcard.com/report/github.com/goairix/fs)
-[![License](https://img.shields.io/github/license/dysodeng/fs.svg)](https://github.com/goairix/fs/blob/main/LICENSE)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/dysodeng/fs)
+[![Go Version](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go)](https://go.dev/)
+[![Go Reference](https://pkg.go.dev/badge/github.com/goairix/fs/v2.svg)](https://pkg.go.dev/github.com/goairix/fs/v2)
+[![CI](https://github.com/goairix/fs/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/goairix/fs/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/goairix/fs?sort=semver)](https://github.com/goairix/fs/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Go FileSystem 是一个统一的文件系统接口实现，支持本地文件系统和多种云存储服务。它提供了一致的 API 来操作不同的存储系统，使得在不同存储系统之间切换变得简单。
+面向 **Go 1.25+** 的统一文件系统与对象存储抽象库——一套正交接口，透明对接本地磁盘、内存文件系统与主流云对象存储。
 
-## Features
+[详细项目与架构文档](docs/ARCHITECTURE.md) · [v0 → v2 迁移指南](docs/MIGRATION_V2.md) · [可运行示例](examples/) · [更新日志 / Releases](https://github.com/goairix/fs/releases)
 
-- 统一的文件系统接口
-- 支持多种存储驱动
-  - 本地文件系统
-  - MinIO 对象存储
-  - 阿里云 OSS
-  - 华为云 OBS
-  - 腾讯云 COS
-  - AWS S3
-- 完整的文件操作支持
-  - 文件的读写、复制、移动、删除
-  - 目录的创建、删除、遍历
-  - 文件元数据的读写
-  - MIME 类型检测
-  - 文件上传
-    - 普通文件上传
-    - 支持大文件分片上传
-    - 支持分片断点续传
+---
 
-## Installation
+## 核心特性
+
+- **根模块零第三方依赖**：`github.com/goairix/fs/v2` 纯标准库实现，内置核心接口、流式上传器、迭代器、`io/fs` 适配器、内存实现 `memfs`、一致性测试套件 `fstest` 及本地驱动 `driver/local`。
+- **云存储驱动按需独立引入**：AWS S3 / S3 兼容、MinIO、阿里云 OSS（官方 SDK v2 + V4 签名）、华为云 OBS、腾讯云 COS 均为独立 Go 子模块，互不污染依赖树。
+- **小核心 + 可选能力接口**：`fs.FS` 保持精简并在 v2 内冻结，高级能力通过 `fs.As*` 安全探测，杜绝半实现与静默空操作。
+- **跨驱动统一语义**：统一路径规范、`SubPath` 全链路透明隔离、标准哨兵错误、`ByteRange` 边界、分页游标、UTC 秒级 `ModTime` 与元数据约束。
+- **大文件与流式友好**：内置 `fs.Upload` 与 `fs.OpenWriter`，未知长度流自动单片精确 `Content-Length` 直传或并发分片上传；超大对象服务端拷贝自动切换分片拷贝；目录批量删拷全程流式低内存。
+- **安全本地沙箱**：`driver/local` 基于 Go `os.Root` 防止符号链接逃逸，原子写入文件，支持通过 `MultipartStorage` 接口自定义分片状态存储。
+
+---
+
+## 模块与安装
+
+要求 **Go 1.25.0+**。
+
+| 模块 | 说明 | 底层依赖 | 安装命令 |
+| --- | --- | --- | --- |
+| `github.com/goairix/fs/v2` | 核心接口、工具、`driver/local`、`memfs`、`fstest` | 零第三方依赖（纯标准库） | `go get github.com/goairix/fs/v2` |
+| `github.com/goairix/fs/driver/s3/v2` | AWS S3 及 S3 兼容存储（R2 / Ceph / MinIO 等） | `aws-sdk-go-v2/service/s3` | `go get github.com/goairix/fs/driver/s3/v2` |
+| `github.com/goairix/fs/driver/minio/v2` | MinIO 对象存储 | `minio-go/v7` | `go get github.com/goairix/fs/driver/minio/v2` |
+| `github.com/goairix/fs/driver/alioss/v2` | 阿里云 OSS（V4 签名） | `alibabacloud-oss-go-sdk-v2` | `go get github.com/goairix/fs/driver/alioss/v2` |
+| `github.com/goairix/fs/driver/hwobs/v2` | 华为云 OBS | `huaweicloud-sdk-go-obs` | `go get github.com/goairix/fs/driver/hwobs/v2` |
+| `github.com/goairix/fs/driver/txcos/v2` | 腾讯云 COS | `cos-go-sdk-v5` | `go get github.com/goairix/fs/driver/txcos/v2` |
+
+---
+
+## 快速开始
+
+### 1. 基础读写、范围读取与遍历
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"strings"
+
+	"github.com/goairix/fs/v2"
+	"github.com/goairix/fs/v2/driver/local"
+)
+
+func main() {
+	ctx := context.Background()
+
+	drv, err := local.New(local.Config{
+		RootPath: "./data",
+		SubPath:  "uploads",
+		BaseURL:  "https://files.example.com",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer drv.Close()
+
+	// 写入对象
+	if err := drv.Put(ctx, "docs/hello.txt", strings.NewReader("hello fs v2"),
+		fs.WithContentType("text/plain"),
+	); err != nil {
+		log.Fatal(err)
+	}
+
+	// 按字节范围读取
+	rc, err := drv.Get(ctx, "docs/hello.txt", fs.WithRange(0, 5))
+	if err != nil {
+		log.Fatal(err)
+	}
+	data, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	fmt.Println(string(data)) // hello
+
+	// 惰性分页遍历（Go 1.23+ range-over-func）
+	for entry, err := range fs.IterList(ctx, drv, "", fs.WithRecursive(true)) {
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(entry.Path, entry.Size)
+	}
+
+	// 可选能力安全探测
+	if resolver, ok := fs.AsURLResolver(drv); ok {
+		u, _ := resolver.URL(ctx, "docs/hello.txt")
+		fmt.Println(u) // https://files.example.com/uploads/docs/hello.txt
+	}
+}
+```
+
+### 2. 流式大文件上传、写入器与 `io/fs` 适配
+
+```go
+// 未知长度流：<= 1 片自动精确 Content-Length 单次 Put，> 1 片自动并发分片上传
+err := fs.Upload(ctx, drv, "archive/backup.tar.gz", unknownLenReader,
+	fs.WithPartSize(16<<20),
+	fs.WithUploadConcurrency(4),
+	fs.WithContentType("application/gzip"),
+)
+
+// 将任意驱动适配为流式 io.WriteCloser
+w := fs.OpenWriter(ctx, drv, "exports/report.csv", fs.WithContentType("text/csv"))
+_, _ = io.WriteString(w, "id,name\n1,alice\n")
+if err := w.Close(); err != nil {
+	log.Fatal(err)
+}
+
+// 适配标准库 io/fs.FS（可直接用于 http.FS / template.ParseFS 等）
+stdFS := fs.ToIOFS(ctx, drv)
+raw, err := iofs.ReadFile(stdFS, "docs/hello.txt")
+```
+
+更多云驱动（S3 / MinIO / 阿里云 OSS / 华为云 OBS / 腾讯云 COS）完整用法见 [examples/](examples/)。
+
+---
+
+## 驱动能力矩阵
+
+| 驱动 | `FS` | `MultipartUploader` | `URLResolver` | `URLSigner` | `MetadataUpdater` | `BatchDeleter` | `NativeFileFS` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `memfs` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| `driver/local` | ✅ | ✅ | 条件（`BaseURL != ""`） | ❌ | ❌ | ✅ | ✅ |
+| `driver/s3/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `driver/minio/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `driver/alioss/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `driver/hwobs/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `driver/txcos/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+
+使用 `fs.AsMultipartUploader`、`fs.AsURLResolver`、`fs.AsURLSigner`、`fs.AsMetadataUpdater`、`fs.AsBatchDeleter`、`fs.AsNativeFileFS` 进行能力探测。
+
+---
+
+## 文档导航
+
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：完整的项目与架构文档，涵盖多模块设计、接口与能力模型、跨驱动统一语义契约、流式上传与并发机制、各云驱动配置与差异说明、测试/发布体系以及自定义驱动开发指南。
+- **[docs/MIGRATION_V2.md](docs/MIGRATION_V2.md)**：从 `v0.x` 升级至 `v2` 的破坏性变更与迁移对照表。
+- **[examples/](examples/)**：6 种存储驱动（`local`、`s3`、`minio`、`alioss`、`hwobs`、`txcos`）的可运行示例。
+
+---
+
+## 测试与开发
 
 ```bash
-go get github.com/goairix/fs
+# 运行根模块（含 driver/local、memfs、fstest）单元测试与竞态检测
+GOWORK=off go test -count=1 -race ./...
 ```
 
-## Usage
-### 本地文件系统
-```go
-package main
+- **业务单元测试**：直接使用内置内存驱动 `github.com/goairix/fs/v2/memfs`。
+- **自定义驱动验证**：使用一致性测试套件 `github.com/goairix/fs/v2/fstest`，通过 `fstest.Run(t, factory)` 一键验证契约合规性。
+- **真实云/MinIO 集成测试**：支持通过 `FS_IT_*` 环境变量运行真实后端全量契约测试，详细变量列表见 [docs/ARCHITECTURE.md#72-真实环境集成测试环境变量](docs/ARCHITECTURE.md#72-真实环境集成测试环境变量)。
 
-import (
-    "context"
-    f "github.com/goairix/fs"
-    "github.com/goairix/fs/driver/local"
-)
+---
 
-func main() {
-    fs, err := local.New(local.Config{RootPath: "./storage"})
-	if err != nil {
-		panic(err)
-    }
-    
-    // 写入文件
-    writer, err := fs.Create(
-		context.Background(), 
-		"test.txt", 
-		f.WithContentType("text/plain"),
-    )
-    if err != nil {
-        panic(err)
-    }
-    writer.Write([]byte("Hello, World!"))
-    writer.Close()
-}
-```
+## 版本说明
 
-### 使用 Redis 保存本地分片上传状态
+- **`v2`（当前主开发版本）**：面向 Go 1.25+ 的全新多模块架构，支持独立云驱动子模块。
+- **`release/v0`（`v0.3.14`）**：旧版单模块分支，已进入维护冻结状态，新项目请直接使用 `v2`。
 
-先安装可选模块。
+---
 
-```sh
-go get github.com/goairix/fs/driver/local/redis@v0.1.0
-```
+## Contributing
 
-将已有的 go-redis 客户端传给本地驱动。调用方负责关闭客户端。
+欢迎提交 Issue 和 Pull Request！提交代码前请确保：
 
-```go
-import (
-    "github.com/goairix/fs"
-    "github.com/goairix/fs/driver/local"
-    multipartredis "github.com/goairix/fs/driver/local/redis"
-    "github.com/redis/go-redis/v9"
-)
+1. 根模块保持零第三方依赖（`go.mod` 无 `require`）；
+2. 新增或修改驱动行为通过 `fstest` 契约测试与 `go test -race ./...`；
+3. 各模块 `go.mod` 不包含本地 `replace` 指令。
 
-func localFS(client redis.UniversalClient) (fs.FileSystem, error) {
-    return local.New(local.Config{
-        RootPath:         "./storage",
-        MultipartStorage: multipartredis.New(client, ""),
-    })
-}
-```
+---
 
-空前缀使用 `fs:multipart:`，自定义前缀按原样拼接上传 ID。Redis 中保存无过期时间的 JSON，沿用 `path`、`upload_id`、`parts` 和 `create_time` 字段。沿用原 Redis 数据库和前缀，并确保原分片临时文件仍可访问，即可继续已有上传。
+## License
 
-列举状态使用分页 `SCAN`，在 Redis Cluster 中扫描每个主节点。列表跳过已删除或无法读取、解码的单条记录，其余上传仍可见。扫描失败时返回错误。直接调用 `Get` 可获取指定记录的读取或解码错误。
-
-### MinIO 对象存储
-```go
-package main
-
-import (
-    "context"
-    f "github.com/goairix/fs"
-    "github.com/goairix/fs/driver/minio"
-)
-
-func main() {
-    config := minio.Config{
-        Endpoint:        "play.min.io",
-        AccessKeyID:     "your-access-key",
-        SecretAccessKey: "your-secret-key",
-        UseSSL:          true,
-        BucketName:      "your-bucket",
-        Location:        "us-east-1",
-    }
-	
-    fs, err := minio.New(config)
-    if err != nil {
-        panic(err)
-    }
-    
-    // 写入文件
-    writer, err := fs.Create(
-        context.Background(),
-        "test.txt",
-        f.WithContentType("text/plain"),
-    )
-    if err != nil {
-        panic(err)
-    }
-    writer.Write([]byte("Hello, MinIO!"))
-    writer.Close()
-}
-```
-
-### 阿里云 OSS
-```go
-package main
-
-import (
-    "context"
-    f "github.com/goairix/fs"
-    "github.com/goairix/fs/driver/alioss"
-)
-
-func main() {
-    config := alioss.Config{
-        Endpoint:        "oss-cn-hangzhou.aliyuncs.com",
-        AccessKeyID:     "your-access-key",
-        SecretAccessKey: "your-secret-key",
-        BucketName:      "your-bucket",
-    }
-	
-    fs, err := alioss.New(config)
-    if err != nil {
-        panic(err)
-    }
-    
-    // 写入文件
-    writer, err := fs.Create(
-        context.Background(),
-        "test.txt",
-        f.WithContentType("text/plain"),
-    )
-    if err != nil {
-        panic(err)
-    }
-    writer.Write([]byte("Hello, OSS!"))
-    writer.Close()
-}
-```
-
-### 华为云 OBS
-```go
-package main
-
-import (
-    "context"
-    f "github.com/goairix/fs"
-    "github.com/goairix/fs/driver/hwobs"
-)
-
-func main() {
-    config := hwobs.Config{
-        Endpoint:        "obs.cn-north-4.myhuaweicloud.com",
-        AccessKeyID:     "your-access-key",
-        SecretAccessKey: "your-secret-key",
-        BucketName:      "your-bucket",
-    }
-	
-    fs, err := hwobs.New(config)
-    if err != nil {
-        panic(err)
-    }
-    
-    // 写入文件
-    writer, err := fs.Create(
-        context.Background(),
-        "test.txt",
-        f.WithContentType("text/plain"),
-    )
-    if err != nil {
-        panic(err)
-    }
-    writer.Write([]byte("Hello, OBS!"))
-    writer.Close()
-}
-```
-
-### 腾讯云 COS
-```go
-package main
-
-import (
-    "context"
-    f "github.com/goairix/fs"
-    "github.com/goairix/fs/driver/txcos"
-)
-
-func main() {
-    config := txcos.Config{
-        BucketURL:      "https://example-1234567890.cos.ap-guangzhou.myqcloud.com",
-        SecretID:       "your-secret-id",
-        SecretKey:      "your-secret-key",
-    }
-	
-    fs, err := txcos.New(config)
-    if err != nil {
-        panic(err)
-    }
-    
-    // 写入文件
-    writer, err := fs.Create(
-        context.Background(),
-        "test.txt",
-        f.WithContentType("text/plain"),
-    )
-    if err != nil {
-        panic(err)
-    }
-    writer.Write([]byte("Hello, COS!"))
-    writer.Close()
-}
-```
-
-### AWS S3
-```go
-package main
-
-import (
-    "context"
-    f "github.com/goairix/fs"
-    "github.com/goairix/fs/driver/s3"
-)
-
-func main() {
-    config := s3.Config{
-        Region:          "us-east-1",
-        Endpoint:        "https://s3.amazonaws.com", // S3 服务地址（可选，用于兼容其他 S3 协议的存储服务）
-        AccessKeyID:     "your-access-key",
-        SecretAccessKey: "your-secret-key",
-        BucketName:      "your-bucket",
-        UsePathStyle:    false,                      // 是否使用路径样式访问
-    }
-    
-    fs, err := s3.New(config)
-    if err != nil {
-        panic(err)
-    }
-    
-    // 写入文件
-    writer, err := fs.Create(
-        context.Background(),
-        "test.txt",
-        f.WithContentType("text/plain"),
-    )
-    if err != nil {
-        panic(err)
-    }
-    writer.Write([]byte("Hello, S3!"))
-    writer.Close()
-}
-```
-
-## 文件上传功能
-
-所有存储驱动都支持三种文件上传方式：普通文件上传、分片文件上传和分片断点续传。
-
-### 普通文件上传
-适用于小文件上传的场景，使用简单直接：
-```go
-package main
-
-import (
-    "context"
-    "os"
-    "github.com/goairix/fs/driver/alioss" // 这里以阿里云OSS为例
-)
-
-func main() {
-    // 初始化存储驱动
-    config := alioss.Config{
-        Endpoint:        "oss-cn-hangzhou.aliyuncs.com",
-        AccessKeyID:     "your-access-key",
-        SecretAccessKey: "your-secret-key",
-        BucketName:      "your-bucket",
-    }
-    
-    fs, err := alioss.New(config)
-    if err != nil {
-        panic(err)
-    }
-
-    // 打开本地文件
-    file, err := os.Open("local-file.txt")
-    if err != nil {
-        panic(err)
-    }
-    defer file.Close()
-
-    // 使用 Uploader 接口上传文件
-    uploader := fs.Uploader()
-    err = uploader.Upload(context.Background(), "remote-file.txt", file)
-    if err != nil {
-        panic(err)
-    }
-}
-```
-
-### 文件分片上传
-分片上传是将大文件分割成多个小文件进行上传，每个小文件的大小可以根据实际情况进行调整。以下是一个示例：
-```go
-package main
-
-import (
-    "context"
-    "io"
-    "os"
-    "github.com/goairix/fs/driver/alioss"
-)
-
-func main() {
-    // 初始化存储驱动
-    config := alioss.Config{
-        Endpoint:        "oss-cn-hangzhou.aliyuncs.com",
-        AccessKeyID:     "your-access-key",
-        SecretAccessKey: "your-secret-key",
-        BucketName:      "your-bucket",
-    }
-    
-    fs, err := alioss.New(config)
-    if err != nil {
-        panic(err)
-    }
-
-    uploader := fs.Uploader()
-
-    // 1. 初始化分片上传
-    uploadID, err := uploader.InitMultipartUpload(context.Background(), "large-file.zip")
-    if err != nil {
-        panic(err)
-    }
-
-    // 2. 分片上传
-    var parts []fs.MultipartPart
-    partSize := int64(5 * 1024 * 1024) // 5MB per part
-    file, _ := os.Open("local-large-file.zip")
-    defer file.Close()
-    
-    buffer := make([]byte, partSize)
-    for partNumber := 1; ; partNumber++ {
-        n, err := file.Read(buffer)
-        if err == io.EOF {
-            break
-        }
-        
-        etag, err := uploader.UploadPart(context.Background(), "large-file.zip", uploadID, partNumber, bytes.NewReader(buffer[:n]))
-        if err != nil {
-            // 出错时可以中断上传
-            uploader.AbortMultipartUpload(context.Background(), "large-file.zip", uploadID)
-            panic(err)
-        }
-        
-        parts = append(parts, fs.MultipartPart{
-            PartNumber: partNumber,
-            ETag:      etag,
-        })
-    }
-
-    // 3. 完成上传
-    err = uploader.CompleteMultipartUpload(context.Background(), "large-file.zip", uploadID, parts)
-    if err != nil {
-        panic(err)
-    }
-}
-```
-
-### 分片上传查询前缀与自定义传输
-
-所有驱动均支持按路径前缀查询未完成的分片上传：
-
-```go
-uploads, err := fsCli.Uploader().ListMultipartUploads(ctx, fs.WithMultipartPrefix("reports/"))
-```
-
-非空前缀相对于配置的 `SubPath`。例如 `SubPath: "tenant"` 和前缀 `"reports/"` 在云存储中查询 `tenant/reports/`；Local 按保存的相对路径 `reports/` 过滤。未传选项或前缀为空时保留原查询范围，不会自动限制到 `SubPath`。云驱动自动读取全部分页。
-
-这是前缀匹配，精确查找单个文件时仍需比较返回的 `Path`。云驱动返回的路径包含 `SubPath`，Local 返回上传时传入的相对路径。
-
-MinIO、AliOSS、OBS、S3 和 COS 的 `Config` 均提供可选的 `Transport http.RoundTripper`，可用于自定义代理、TLS 或测试传输；为 `nil` 时使用各 SDK 默认传输。COS 仍由 SDK 包装请求签名。
-
-### 分片断点续传
-断点续传是在上传过程中，如果网络中断或上传失败，可以从上次中断的位置继续上传。以下是一个示例：
-```go
-func resumeUpload(fsCli fs.FileSystem, localFile, remotePath string) error {
-    ctx := context.Background()
-    uploader := fsCli.Uploader()
-    
-    // 1. 查找未完成的上传任务
-    uploads, err := uploader.ListMultipartUploads(ctx)
-    if err != nil {
-        return err
-    }
-    
-    var targetUpload fs.MultipartUploadInfo
-    for _, upload := range uploads {
-        if upload.Path == remotePath {
-            targetUpload = upload
-            break
-        }
-    }
-    
-    // 2. 获取已上传的分片
-    parts, err := uploader.ListUploadedParts(ctx, remotePath, targetUpload.UploadID)
-    if err != nil {
-        return err
-    }
-    
-    // 3. 创建已上传分片的映射
-    uploadedParts := make(map[int]struct{})
-    for _, part := range parts {
-        uploadedParts[part.PartNumber] = struct{}{}
-    }
-    
-    // 4. 继续上传未完成的分片
-    file, err := os.Open(localFile)
-    if err != nil {
-        return err
-    }
-    defer file.Close()
-    
-    partSize := int64(5 * 1024 * 1024)
-    for partNumber := 1; ; partNumber++ {
-        // 跳过已上传的分片
-        if _, exists := uploadedParts[partNumber]; exists {
-            file.Seek(int64(partNumber-1)*partSize, io.SeekStart)
-            continue
-        }
-        
-        buffer := make([]byte, partSize)
-        n, err := file.Read(buffer)
-        if err == io.EOF {
-            break
-        }
-        
-        etag, err := uploader.UploadPart(ctx, remotePath, targetUpload.UploadID, partNumber, bytes.NewReader(buffer[:n]))
-        if err != nil {
-            return err
-        }
-        
-        parts = append(parts, fs.MultipartPart{
-            PartNumber: partNumber,
-            ETag:      etag,
-        })
-    }
-    
-    // 5. 完成上传
-    return uploader.CompleteMultipartUpload(ctx, remotePath, targetUpload.UploadID, parts)
-}
-```
+本项目采用 [MIT License](LICENSE) 开源许可。

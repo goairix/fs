@@ -1,0 +1,55 @@
+name: Release v2
+
+on:
+  push:
+    tags:
+      - "v2.*"
+      - "driver/*/v2.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "为已存在的 v2 tag 补发或更新 Release"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Resolve tag metadata and generate release notes
+        id: meta
+        run: bash .github/scripts/release.sh resolve
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ steps.meta.outputs.module_dir }}/go.mod
+
+      - name: Verify module before release
+        run: bash .github/scripts/release.sh verify
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+        run: bash .github/scripts/release.sh publish
+
+      - name: Warm Go module proxy
+        continue-on-error: true
+        run: bash .github/scripts/release.sh warm
