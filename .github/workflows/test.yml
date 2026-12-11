@@ -51,7 +51,12 @@ jobs:
           for mod in driver/*/go.mod; do
             dir=$(dirname "$mod")
             go work use "./$dir"
+            name=$(basename "$dir")
+            go work edit -replace "github.com/goairix/fs/driver/${name}/v2@v2.0.0=./$dir"
           done
+          if [ -f examples/go.mod ]; then
+            go work use ./examples
+          fi
           go work edit -replace github.com/goairix/fs/v2@v2.0.0=.
       - name: Vet and test driver modules
         env:
@@ -65,3 +70,7 @@ jobs:
             echo "=== Testing $dir ==="
             (cd "$dir" && go vet ./... && go test -count=1 -race ./...)
           done
+          if [ -f examples/go.mod ]; then
+            echo "=== Building examples ==="
+            (cd examples && go build ./...)
+          fi

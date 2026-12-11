@@ -1,7 +1,8 @@
 #!/bin/bash
+set -u
 
 # 获取所有待提交的 .go 文件
-files=$(git diff --cached --name-only --diff-filter=ACM | grep '\.go$')
+files=$(git diff --cached --name-only --diff-filter=ACM | grep '\.go$' || true)
 
 PASS=true
 
@@ -9,26 +10,23 @@ if [[ -n "$files" ]]; then
     # 格式化代码并优化导入
     echo "Running goimports..."
     for file in $files; do
-        # 检查 goimports 是否安装
         if ! command -v goimports &> /dev/null; then
             echo "goimports not found, installing..."
             go install golang.org/x/tools/cmd/goimports@latest
         fi
 
-        goimports -w -v "$file"
+        goimports -w "$file"
         if [ $? -ne 0 ]; then
             echo "goimports failed on file $file"
             PASS=false
             break
         fi
 
-        # 如果当前文件没有被格式化，就格式化它
         UN_FORMATTED=$(gofmt -l "$file")
-        if [ "$UN_FORMATTED" != "" ];then
-            gofmt -w "$PWD"/"$UN_FORMATTED"
-            # shellcheck disable=SC2181
-            if [ $? != 0 ]; then
-                printf "gofmt error \n"
+        if [ "$UN_FORMATTED" != "" ]; then
+            gofmt -w "$PWD/$UN_FORMATTED"
+            if [ $? -ne 0 ]; then
+                printf "gofmt error\n"
                 PASS=false
             fi
         fi
@@ -36,33 +34,54 @@ if [[ -n "$files" ]]; then
         git add "$file"
     done
 
-    # 运行 go vet
-    echo "Running go vet..."
-    go vet ./...
-    if [ $? -ne 0 ]; then
-        echo "Go vet failed"
-        PASS=false
-        break
-    fi
-
-    # 检测隐患变量
-    # 需要安装：go install golang.org/x/tools/go/analysis/passes/shadow/cmd/shadow
-    # shellcheck disable=SC2046
-    echo "Running shadow..."
-    go vet -vettool=$(which shadow)
-    # shellcheck disable=SC2181
-    if [ $? != 0 ]; then
-        printf "shadow error \n"
+    # 校验根模块零第三方依赖
+    if grep -q '^require' go.mod; then
+        echo "root go.mod must not have any external require"
         PASS=false
     fi
 
-    # 运行 golangci-lint
-    echo "Running golangci-lint..."
-    golangci-lint run --issues-exit-code=0  # 添加此参数使警告不会导致命令失败
-    if [ $? -ne 0 ]; then
-        echo "Golangci-lint encountered errors (warnings are allowed)"
-        PASS=false
-        break
+    # 检查根模块（GOWORK=off）及所有子模块
+    SHADOW_BIN=$(command -v shadow || true)
+    HAS_LINT=$(command -v golangci-lint || true)
+
+    check_module() {
+        local dir="$1"
+        local env_prefix="$2"
+        echo "Checking module: $dir"
+        if [ -n "$env_prefix" ]; then
+            (cd "$dir" && env "$env_prefix" go vet ./...) || return 1
+            if [ -n "$SHADOW_BIN" ]; then
+                (cd "$dir" && env "$env_prefix" go vet -vettool="$SHADOW_BIN" ./...) || return 1
+            fi
+            if [ -n "$HAS_LINT" ]; then
+                (cd "$dir" && env "$env_prefix" golangci-lint run) || return 1
+            fi
+        else
+            (cd "$dir" && go vet ./...) || return 1
+            if [ -n "$SHADOW_BIN" ]; then
+                (cd "$dir" && go vet -vettool="$SHADOW_BIN" ./...) || return 1
+            fi
+            if [ -n "$HAS_LINT" ]; then
+                (cd "$dir" && golangci-lint run) || return 1
+            fi
+        fi
+    }
+
+    if $PASS; then
+        check_module "." "GOWORK=off" || PASS=false
+    fi
+
+    if $PASS; then
+        for mod in driver/*/go.mod; do
+            [ -f "$mod" ] || continue
+            dir=$(dirname "$mod")
+            check_module "$dir" "" || { PASS=false; break; }
+        done
+    fi
+
+    if $PASS && [ -f "examples/go.mod" ]; then
+        echo "Building examples..."
+        (cd examples && go build ./...) || PASS=false
     fi
 fi
 
