@@ -325,3 +325,81 @@ func TestMinIOGetRangeZeroToEndAndSelfCopy(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestMinIOGetByteRangeHeaderAndListMultipartsFallback(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		gotRange string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		q := req.URL.Query()
+		if q.Has("location") {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<LocationConstraint>us-east-1</LocationConstraint>`)
+			return
+		}
+		if q.Has("uploads") {
+			w.Header().Set("Content-Type", "application/xml")
+			// 模拟 MinIO 服务端：非空目录 prefix 返回空，空 prefix 返回内存缓存的活跃上传
+			if q.Get("prefix") != "" {
+				_, _ = io.WriteString(w, `<ListMultipartUploadsResult><Bucket>test-bucket</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>`)
+				return
+			}
+			_, _ = io.WriteString(w, `<ListMultipartUploadsResult>
+				<Bucket>test-bucket</Bucket>
+				<IsTruncated>false</IsTruncated>
+				<Upload><Key>tenant/mp/report.bin</Key><UploadId>up-1</UploadId><Initiated>2026-12-11T00:00:00.000Z</Initiated></Upload>
+				<Upload><Key>other/mp/leak.bin</Key><UploadId>up-2</UploadId><Initiated>2026-12-11T00:00:00.000Z</Initiated></Upload>
+			</ListMultipartUploadsResult>`)
+			return
+		}
+		if req.Method == http.MethodGet {
+			mu.Lock()
+			gotRange = req.Header.Get("Range")
+			mu.Unlock()
+			w.Header().Set("Content-Length", "4")
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Last-Modified", "Mon, 02 Jan 2026 15:04:05 GMT")
+			w.Header().Set("ETag", `"e1"`)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "4567")
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	drv, err := New(Config{
+		Endpoint:        srv.URL,
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		BucketName:      "test-bucket",
+		SubPath:         "tenant",
+		Location:        "us-east-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	rc, err := drv.Get(ctx, "a.txt", fs.WithRange(4, 4))
+	if err != nil {
+		t.Fatalf("Get Range: %v", err)
+	}
+	b, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	mu.Lock()
+	r := gotRange
+	mu.Unlock()
+	if r != "bytes=4-7" || string(b) != "4567" {
+		t.Fatalf("Get Range got header=%q body=%q, want bytes=4-7 / 4567", r, b)
+	}
+
+	ups, err := drv.ListMultiparts(ctx, fs.WithPrefix("mp/"))
+	if err != nil {
+		t.Fatalf("ListMultiparts: %v", err)
+	}
+	if len(ups) != 1 || ups[0].UploadID != "up-1" || ups[0].Path != "mp/report.bin" {
+		t.Fatalf("ListMultiparts = %+v, want [up-1 mp/report.bin]", ups)
+	}
+}

@@ -190,38 +190,57 @@ func (d *Driver) ListMultiparts(ctx context.Context, opts ...fs.MultipartListOpt
 		}
 	}
 
-	input := &s3.ListMultipartUploadsInput{
-		Bucket: aws.String(d.config.BucketName),
-	}
-	if backendPrefix != "" {
-		input.Prefix = aws.String(backendPrefix)
+	listWithPrefix := func(queryPrefix string) ([]fs.MultipartUpload, error) {
+		input := &s3.ListMultipartUploadsInput{
+			Bucket: aws.String(d.config.BucketName),
+		}
+		if queryPrefix != "" {
+			input.Prefix = aws.String(queryPrefix)
+		}
+
+		items := make([]fs.MultipartUpload, 0)
+		for {
+			out, err := d.client.ListMultipartUploads(ctx, input)
+			if err != nil {
+				return nil, mapError("list_multiparts", o.Prefix, err)
+			}
+			if out == nil {
+				break
+			}
+			for _, u := range out.Uploads {
+				k := aws.ToString(u.Key)
+				if backendPrefix != "" && !strings.HasPrefix(k, backendPrefix) {
+					continue
+				}
+				logical, ok := d.scope.FromBackend(k)
+				if !ok {
+					continue
+				}
+				items = append(items, fs.MultipartUpload{
+					UploadID:   aws.ToString(u.UploadId),
+					Path:       logical,
+					CreateTime: aws.ToTime(u.Initiated),
+				})
+			}
+			if !aws.ToBool(out.IsTruncated) {
+				break
+			}
+			input.KeyMarker = out.NextKeyMarker
+			input.UploadIdMarker = out.NextUploadIdMarker
+		}
+		return items, nil
 	}
 
-	uploads := make([]fs.MultipartUpload, 0)
-	for {
-		out, err := d.client.ListMultipartUploads(ctx, input)
+	uploads, err := listWithPrefix(backendPrefix)
+	if err != nil {
+		return nil, err
+	}
+	// 自定义 Endpoint（如 MinIO）上对目录前缀 ListMultipartUploads 可能返回空，回退无前缀查询并在客户端过滤。
+	if len(uploads) == 0 && backendPrefix != "" && d.config.Endpoint != "" {
+		uploads, err = listWithPrefix("")
 		if err != nil {
-			return nil, mapError("list_multiparts", o.Prefix, err)
+			return nil, err
 		}
-		if out == nil {
-			break
-		}
-		for _, u := range out.Uploads {
-			logical, ok := d.scope.FromBackend(aws.ToString(u.Key))
-			if !ok {
-				continue
-			}
-			uploads = append(uploads, fs.MultipartUpload{
-				UploadID:   aws.ToString(u.UploadId),
-				Path:       logical,
-				CreateTime: aws.ToTime(u.Initiated),
-			})
-		}
-		if !aws.ToBool(out.IsTruncated) {
-			break
-		}
-		input.KeyMarker = out.NextKeyMarker
-		input.UploadIdMarker = out.NextUploadIdMarker
 	}
 
 	sort.Slice(uploads, func(i, j int) bool {

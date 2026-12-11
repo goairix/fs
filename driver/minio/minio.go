@@ -266,30 +266,26 @@ func (d *Driver) Get(ctx context.Context, p string, opts ...fs.GetOption) (io.Re
 		}
 	}
 
-	obj, err := d.client.GetObject(ctx, d.config.BucketName, key, getOpts)
+	// 使用 Core.GetObject 直接发起带 Range 的 HTTP GET，避免 minio.Object.Stat() 删掉 Range 头且无额外 goroutine
+	rc, _, _, err := d.core.GetObject(ctx, d.config.BucketName, key, getOpts)
 	if err != nil {
-		return nil, mapError("get", p, err)
-	}
-	if obj == nil {
-		return io.NopCloser(bytes.NewReader(nil)), nil
-	}
-	// minio.GetObject 惰性发起 HTTP 请求，触发 Stat 确保在 Get 返回时就能暴露 NotFound/InvalidRange/IsDir
-	if _, serr := obj.Stat(); serr != nil {
-		_ = obj.Close()
-		if o.Range != nil && isStatusOrCode(serr, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "RequestedRangeNotSatisfiable") {
+		if o.Range != nil && isStatusOrCode(err, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "RequestedRangeNotSatisfiable") {
 			if stat, herr := d.client.StatObject(ctx, d.config.BucketName, key, minio.StatObjectOptions{}); herr == nil && o.Range.Offset == stat.Size {
 				return io.NopCloser(bytes.NewReader(nil)), nil
 			}
 			return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
 		}
-		if isStatusOrCode(serr, http.StatusNotFound, "NoSuchKey", "NotFound") {
+		if isStatusOrCode(err, http.StatusNotFound, "NoSuchKey", "NotFound") {
 			if isDir, _ := d.hasDir(ctx, key); isDir {
 				return nil, fs.WrapPathError("get", p, fs.ErrIsDir)
 			}
 		}
-		return nil, mapError("get", p, serr)
+		return nil, mapError("get", p, err)
 	}
-	return obj, nil
+	if rc == nil {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return rc, nil
 }
 
 func (d *Driver) hasDir(ctx context.Context, backendKey string) (bool, error) {

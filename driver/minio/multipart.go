@@ -143,29 +143,49 @@ func (d *Driver) ListMultiparts(ctx context.Context, opts ...fs.MultipartListOpt
 		}
 	}
 
-	listCtx, cancel := context.WithCancel(ctx)
-	ch := d.client.ListIncompleteUploads(listCtx, d.config.BucketName, backendPrefix, true)
-	defer func() {
-		cancel()
-		for range ch {
-		}
-	}()
+	listWithPrefix := func(queryPrefix string) ([]fs.MultipartUpload, error) {
+		listCtx, cancel := context.WithCancel(ctx)
+		ch := d.client.ListIncompleteUploads(listCtx, d.config.BucketName, queryPrefix, true)
+		defer func() {
+			cancel()
+			for range ch {
+			}
+		}()
 
-	uploads := make([]fs.MultipartUpload, 0)
-	for mp := range ch {
-		if mp.Err != nil {
-			return nil, mapError("list_multiparts", o.Prefix, mp.Err)
+		items := make([]fs.MultipartUpload, 0)
+		for mp := range ch {
+			if mp.Err != nil {
+				return nil, mapError("list_multiparts", o.Prefix, mp.Err)
+			}
+			if backendPrefix != "" && !strings.HasPrefix(mp.Key, backendPrefix) {
+				continue
+			}
+			logical, ok := d.scope.FromBackend(mp.Key)
+			if !ok {
+				continue
+			}
+			items = append(items, fs.MultipartUpload{
+				UploadID:   mp.UploadID,
+				Path:       logical,
+				CreateTime: mp.Initiated,
+			})
 		}
-		logical, ok := d.scope.FromBackend(mp.Key)
-		if !ok {
-			continue
-		}
-		uploads = append(uploads, fs.MultipartUpload{
-			UploadID:   mp.UploadID,
-			Path:       logical,
-			CreateTime: mp.Initiated,
-		})
+		return items, nil
 	}
+
+	uploads, err := listWithPrefix(backendPrefix)
+	if err != nil {
+		return nil, err
+	}
+	// MinIO 服务端对非空 prefix 仅做精确完整对象名匹配，目录前缀会返回空；
+	// 此时回退无前缀查询（命中服务端内存缓存）并在客户端按 backendPrefix 精确过滤。
+	if len(uploads) == 0 && backendPrefix != "" {
+		uploads, err = listWithPrefix("")
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	sort.Slice(uploads, func(i, j int) bool {
 		if uploads[i].Path != uploads[j].Path {
 			return uploads[i].Path < uploads[j].Path
