@@ -1,0 +1,146 @@
+package fs
+
+import (
+	"context"
+	"io"
+	iofs "io/fs"
+)
+
+// FS 核心文件系统接口，所有驱动必须完整实现。
+// v2 期间本接口保持冻结，新增能力通过独立可选接口或根模块辅助函数提供。
+type FS interface {
+	Put(ctx context.Context, path string, r io.Reader, opts ...PutOption) error
+	Get(ctx context.Context, path string, opts ...GetOption) (io.ReadCloser, error)
+	Stat(ctx context.Context, path string) (*ObjectInfo, error)
+	Exists(ctx context.Context, path string) (bool, error)
+	Delete(ctx context.Context, path string) error
+	Copy(ctx context.Context, src, dst string) error
+	Move(ctx context.Context, src, dst string) error
+
+	List(ctx context.Context, dir string, opts ...ListOption) (*ListResult, error)
+	Mkdir(ctx context.Context, dir string) error
+	DeleteDir(ctx context.Context, dir string, opts ...DirOption) error
+	CopyDir(ctx context.Context, src, dst string, opts ...DirOption) error
+	MoveDir(ctx context.Context, src, dst string, opts ...DirOption) error
+
+	Close() error
+}
+
+// MultipartUploader 分片上传能力接口。
+type MultipartUploader interface {
+	InitMultipart(ctx context.Context, path string, opts ...MultipartInitOption) (string, error)
+	UploadPart(ctx context.Context, path, uploadID string, partNumber int, r io.Reader, size int64) (MultipartPart, error)
+	CompleteMultipart(ctx context.Context, path, uploadID string, parts []MultipartPart) error
+	AbortMultipart(ctx context.Context, path, uploadID string) error
+	ListMultiparts(ctx context.Context, opts ...MultipartListOption) ([]MultipartUpload, error)
+	ListParts(ctx context.Context, path, uploadID string) ([]MultipartPart, error)
+}
+
+// URLResolver 生成对象的访问地址并支持从 URL 反解逻辑路径。
+type URLResolver interface {
+	URL(ctx context.Context, path string, opts ...URLOption) (string, error)
+	ParsePath(rawURL string) (string, error)
+}
+
+// URLSigner 生成有时效的预签名 GET/PUT 地址。
+type URLSigner interface {
+	SignGetURL(ctx context.Context, path string, opts ...URLOption) (string, error)
+	SignPutURL(ctx context.Context, path string, opts ...URLOption) (string, error)
+}
+
+// MetadataUpdater 对象用户自定义元数据读写能力。
+type MetadataUpdater interface {
+	GetMetadata(ctx context.Context, path string) (Metadata, error)
+	SetMetadata(ctx context.Context, path string, metadata Metadata, opts ...MetadataOption) error
+}
+
+// BatchDeleter 批量删除能力接口。
+type BatchDeleter interface {
+	DeleteBatch(ctx context.Context, paths []string) error
+}
+
+// File 本地/POSIX 原生文件句柄接口。
+type File interface {
+	io.Reader
+	io.Writer
+	io.Seeker
+	io.ReaderAt
+	io.WriterAt
+	io.Closer
+	Stat() (iofs.FileInfo, error)
+}
+
+// NativeFileFS 原生文件句柄打开能力（仅本地/POSIX 类驱动实现）。
+type NativeFileFS interface {
+	OpenFile(ctx context.Context, path string, flag int, perm iofs.FileMode) (File, error)
+}
+
+// AsMultipartUploader 探测驱动是否支持分片上传能力。
+func AsMultipartUploader(fsys FS) (MultipartUploader, bool) {
+	v, ok := fsys.(MultipartUploader)
+	return v, ok
+}
+
+// AsURLResolver 探测驱动是否支持 URL 解析能力。
+func AsURLResolver(fsys FS) (URLResolver, bool) {
+	v, ok := fsys.(URLResolver)
+	return v, ok
+}
+
+// AsURLSigner 探测驱动是否支持预签名 URL 能力。
+func AsURLSigner(fsys FS) (URLSigner, bool) {
+	v, ok := fsys.(URLSigner)
+	return v, ok
+}
+
+// AsMetadataUpdater 探测驱动是否支持用户元数据更新能力。
+func AsMetadataUpdater(fsys FS) (MetadataUpdater, bool) {
+	v, ok := fsys.(MetadataUpdater)
+	return v, ok
+}
+
+// AsBatchDeleter 探测驱动是否支持批量删除能力。
+func AsBatchDeleter(fsys FS) (BatchDeleter, bool) {
+	v, ok := fsys.(BatchDeleter)
+	return v, ok
+}
+
+// AsNativeFileFS 探测驱动是否支持原生文件句柄能力。
+func AsNativeFileFS(fsys FS) (NativeFileFS, bool) {
+	v, ok := fsys.(NativeFileFS)
+	return v, ok
+}
+
+// InferContentType 推断对象的 Content-Type：优先使用显式值，其次按扩展名推断，
+// 均为空时回退为 "application/octet-stream"。
+func InferContentType(filePath, explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if ct := TypeByExtension(filePath); ct != "" {
+		return ct
+	}
+	return "application/octet-stream"
+}
+
+// SliceRange 依据总大小 size 校验并计算 ByteRange 的实际起始偏移和长度：
+//   - r == nil 返回 (0, size, nil)
+//   - Offset < 0 或 Offset > size 返回 ErrInvalidRange
+//   - Offset == size 返回 (size, 0, nil)
+//   - Length < 0 读取到末尾；Length 超出末尾时截断到末尾
+func SliceRange(size int64, r *ByteRange) (offset, length int64, err error) {
+	if r == nil {
+		return 0, size, nil
+	}
+	if r.Offset < 0 || r.Offset > size {
+		return 0, 0, ErrInvalidRange
+	}
+	if r.Offset == size || r.Length == 0 {
+		return r.Offset, 0, nil
+	}
+	remaining := size - r.Offset
+	if r.Length < 0 || r.Length > remaining {
+		return r.Offset, remaining, nil
+	}
+	return r.Offset, r.Length, nil
+}

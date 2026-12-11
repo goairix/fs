@@ -1,7 +1,10 @@
 package fs
 
 import (
+	"context"
+	"io"
 	"mime"
+	"net/http"
 	"path"
 	"strings"
 )
@@ -591,4 +594,40 @@ func removeCharsetInMimeType(typ string) (str string) {
 		}
 	}
 	return builder.String()
+}
+
+// DetectMIME 检测对象的 MIME 类型：
+// 优先返回 Stat().ContentType（非空且非 "application/octet-stream"），
+// 否则按 Range(0, 512) 读取内容并使用 http.DetectContentType 嗅探，
+// 若结果仍为通用二进制类型且扩展名已知则回退为 TypeByExtension。
+func DetectMIME(ctx context.Context, fsys FS, p string) (string, error) {
+	info, err := fsys.Stat(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir {
+		return "", WrapPathError("detect_mime", p, ErrIsDir)
+	}
+	if info.ContentType != "" && info.ContentType != "application/octet-stream" {
+		return info.ContentType, nil
+	}
+
+	rc, err := fsys.Get(ctx, p, WithRange(0, 512))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rc.Close() }()
+
+	buf := make([]byte, 512)
+	n, err := io.ReadFull(rc, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", err
+	}
+	detected := http.DetectContentType(buf[:n])
+	if detected == "application/octet-stream" {
+		if byExt := TypeByExtension(p); byExt != "" {
+			return byExt, nil
+		}
+	}
+	return detected, nil
 }

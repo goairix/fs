@@ -32,7 +32,7 @@ func ValidateMetadata(m Metadata) (Metadata, error) {
 		}
 		for i := 0; i < len(lower); i++ {
 			c := lower[i]
-			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 				return nil, fmt.Errorf("invalid metadata key %q: %w", k, ErrInvalidArgument)
 			}
 		}
