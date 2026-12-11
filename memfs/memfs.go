@@ -699,6 +699,9 @@ func (m *memFS) UploadPart(ctx context.Context, p, uploadID string, partNumber i
 	if err != nil {
 		return fs.MultipartPart{}, fs.WrapPathError("upload_part", p, err)
 	}
+	if r == nil {
+		r = bytes.NewReader(nil)
+	}
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return fs.MultipartPart{}, fs.WrapPathError("upload_part", p, err)

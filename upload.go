@@ -65,30 +65,24 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 		return po
 	}
 
-	firstBuf := make([]byte, partSize)
-	n, readErr := io.ReadFull(r, firstBuf)
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return readErr
+	// 按需增长读取最多 partSize+1 字节，避免对小流一次性分配整个 8 MiB 缓冲
+	var firstBuf bytes.Buffer
+	if _, err := io.Copy(&firstBuf, io.LimitReader(r, partSize+1)); err != nil {
+		return err
+	}
+	firstBytes := firstBuf.Bytes()
+
+	// 整个流不超过一个分片：带精确 Content-Length 单次 Put 即可完成
+	if int64(len(firstBytes)) <= partSize {
+		return fsys.Put(ctx, p, bytes.NewReader(firstBytes), putOptsFrom(int64(len(firstBytes)))...)
 	}
 
-	// 读取到了末尾：单次 Put 即可完成
-	if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return fsys.Put(ctx, p, bytes.NewReader(firstBuf[:n]), putOptsFrom(int64(n))...)
-	}
-
-	// 刚好读满 partSize，再试探 1 字节确认是否真的还有后续数据
-	var peek [1]byte
-	pn, peekErr := io.ReadFull(r, peek[:])
-	if peekErr != nil && !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, io.ErrUnexpectedEOF) {
-		return peekErr
-	}
-	if pn == 0 {
-		return fsys.Put(ctx, p, bytes.NewReader(firstBuf[:n]), putOptsFrom(int64(n))...)
-	}
+	part1Data := firstBytes[:partSize]
+	peekByte := firstBytes[partSize:]
 
 	uploader, ok := AsMultipartUploader(fsys)
 	if !ok {
-		combined := io.MultiReader(bytes.NewReader(firstBuf[:n]), bytes.NewReader(peek[:pn]), r)
+		combined := io.MultiReader(bytes.NewReader(firstBytes), r)
 		return fsys.Put(ctx, p, combined, putOptsFrom(o.ContentLength)...)
 	}
 
@@ -158,7 +152,9 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 			for job := range jobs {
 				buf := *job.bufPtr
 				part, uerr := uploader.UploadPart(partCtx, p, uploadID, job.partNum, bytes.NewReader(buf[:job.size]), int64(job.size))
-				pool.Put(job.bufPtr)
+				if int64(len(buf)) == partSize {
+					pool.Put(job.bufPtr)
+				}
 				if uerr != nil {
 					recordErr(uerr)
 					continue
@@ -181,9 +177,9 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 	}
 
 	// 投递第 1 片
-	p1 := firstBuf
-	if dispatch(partJob{partNum: 1, bufPtr: &p1, size: n}) {
-		rest := io.MultiReader(bytes.NewReader(peek[:pn]), r)
+	p1 := part1Data
+	if dispatch(partJob{partNum: 1, bufPtr: &p1, size: len(part1Data)}) {
+		rest := io.MultiReader(bytes.NewReader(peekByte), r)
 		for partNum := 2; ; partNum++ {
 			if partNum > MaxMultipartParts {
 				recordErr(ErrTooLarge)

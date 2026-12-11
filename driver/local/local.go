@@ -632,14 +632,18 @@ func (d *localFS) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOp
 		return fs.WrapPathError("copy_dir", src, fs.ErrNotDir)
 	}
 
+	if dstBackend == srcBackend || strings.HasPrefix(dstBackend, srcBackend+"/") {
+		return fs.WrapPathError("copy_dir", dst, fs.ErrInvalidPath)
+	}
+
 	type copyItem struct {
 		srcLogical string
 		dstLogical string
 	}
-	var files []copyItem
-	if err = d.root.MkdirAll(dstBackend, 0755); err != nil {
-		return fs.WrapPathError("copy_dir", dst, d.mapErr(err))
-	}
+	var (
+		dirs  []string
+		files []copyItem
+	)
 
 	err = iofs.WalkDir(d.root.FS(), srcBackend, func(walkPath string, entry iofs.DirEntry, werr error) error {
 		if ctx.Err() != nil {
@@ -653,7 +657,8 @@ func (d *localFS) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOp
 		}
 		rel := strings.TrimPrefix(walkPath, srcBackend+"/")
 		if entry.IsDir() {
-			return d.root.MkdirAll(dstBackend+"/"+rel, 0755)
+			dirs = append(dirs, dstBackend+"/"+rel)
+			return nil
 		}
 		srcLog, ok := d.scope.FromBackend(walkPath)
 		if !ok {
@@ -667,6 +672,14 @@ func (d *localFS) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOp
 	})
 	if err != nil {
 		return fs.WrapPathError("copy_dir", src, d.mapErr(err))
+	}
+	if err = d.root.MkdirAll(dstBackend, 0755); err != nil {
+		return fs.WrapPathError("copy_dir", dst, d.mapErr(err))
+	}
+	for _, dirPath := range dirs {
+		if err = d.root.MkdirAll(dirPath, 0755); err != nil {
+			return fs.WrapPathError("copy_dir", dst, d.mapErr(err))
+		}
 	}
 
 	sem := make(chan struct{}, o.Concurrency)

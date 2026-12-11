@@ -1,6 +1,7 @@
 package local
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -92,6 +93,9 @@ func (d *localFS) UploadPart(ctx context.Context, p, uploadID string, partNumber
 	f, err := os.OpenFile(fullPartPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return fs.MultipartPart{}, fs.WrapPathError("upload_part", p, err)
+	}
+	if r == nil {
+		r = bytes.NewReader(nil)
 	}
 	hasher := md5.New()
 	written, copyErr := io.Copy(f, io.TeeReader(r, hasher))
