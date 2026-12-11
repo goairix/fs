@@ -56,6 +56,7 @@ type Config struct {
 // Driver 实现 v2 文件系统与全部对象存储可选能力接口。
 type Driver struct {
 	client            *s3.Client
+	presigner         *s3.PresignClient
 	config            Config
 	scope             fs.PathScope
 	maxSingleCopySize int64
@@ -139,6 +140,7 @@ func New(conf Config) (*Driver, error) {
 
 	return &Driver{
 		client:            client,
+		presigner:         s3.NewPresignClient(client),
 		config:            conf,
 		scope:             scope,
 		maxSingleCopySize: defaultMaxSingleCopySize,
@@ -796,90 +798,110 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		dstKey string
 		size   int64
 	}
-	var tasks []copyTask
-	paginator := s3.NewListObjectsV2Paginator(d.client, &s3.ListObjectsV2Input{
-		Bucket: aws.String(d.config.BucketName),
-		Prefix: aws.String(srcPrefix),
-	})
-	for paginator.HasMorePages() {
-		out, lerr := paginator.NextPage(ctx)
-		if lerr != nil {
-			return mapError("copy_dir", src, lerr)
-		}
-		if out == nil {
-			continue
-		}
-		for _, obj := range out.Contents {
-			k := aws.ToString(obj.Key)
-			dstKey := dstPrefix + strings.TrimPrefix(k, srcPrefix)
-			tasks = append(tasks, copyTask{srcKey: k, dstKey: dstKey, size: aws.ToInt64(obj.Size)})
-		}
-	}
-	if len(tasks) == 0 {
-		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-	}
-
 	sem := make(chan struct{}, o.Concurrency)
 	var (
 		wg       sync.WaitGroup
 		errMu    sync.Mutex
 		firstErr error
+		found    bool
 	)
-	for _, task := range tasks {
+	paginator := s3.NewListObjectsV2Paginator(d.client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(d.config.BucketName),
+		Prefix: aws.String(srcPrefix),
+	})
+loop:
+	for paginator.HasMorePages() {
 		errMu.Lock()
 		failed := firstErr != nil
 		errMu.Unlock()
 		if failed || ctx.Err() != nil {
 			break
 		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(tk copyTask) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			var cerr error
-			if tk.size > d.maxSingleCopySize {
-				head, herr := d.client.HeadObject(ctx, &s3.HeadObjectInput{
-					Bucket: aws.String(d.config.BucketName),
-					Key:    aws.String(tk.srcKey),
-				})
-				switch {
-				case herr != nil:
-					cerr = mapError("copy_dir", src, herr)
-				case head == nil:
-					cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-				default:
-					cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
-						aws.ToString(head.ContentType),
-						aws.ToString(head.ContentDisposition),
-						aws.ToString(head.CacheControl),
-						normalizeReturnedMeta(head.Metadata),
-					)
-				}
-			} else {
-				_, cobjErr := d.client.CopyObject(ctx, &s3.CopyObjectInput{
-					Bucket:     aws.String(d.config.BucketName),
-					Key:        aws.String(tk.dstKey),
-					CopySource: aws.String(d.copySource(tk.srcKey)),
-				})
-				cerr = mapError("copy_dir", dst, cobjErr)
+		out, lerr := paginator.NextPage(ctx)
+		if lerr != nil {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = mapError("copy_dir", src, lerr)
 			}
-			if cerr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = cerr
-				}
-				errMu.Unlock()
+			errMu.Unlock()
+			break
+		}
+		if out == nil {
+			continue
+		}
+		for _, obj := range out.Contents {
+			found = true
+			errMu.Lock()
+			failed = firstErr != nil
+			errMu.Unlock()
+			if failed || ctx.Err() != nil {
+				break loop
 			}
-		}(task)
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break loop
+			}
+			k := aws.ToString(obj.Key)
+			task := copyTask{
+				srcKey: k,
+				dstKey: dstPrefix + strings.TrimPrefix(k, srcPrefix),
+				size:   aws.ToInt64(obj.Size),
+			}
+			wg.Add(1)
+			go func(tk copyTask) {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				var cerr error
+				if tk.size > d.maxSingleCopySize {
+					head, herr := d.client.HeadObject(ctx, &s3.HeadObjectInput{
+						Bucket: aws.String(d.config.BucketName),
+						Key:    aws.String(tk.srcKey),
+					})
+					switch {
+					case herr != nil:
+						cerr = mapError("copy_dir", src, herr)
+					case head == nil:
+						cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+					default:
+						cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
+							aws.ToString(head.ContentType),
+							aws.ToString(head.ContentDisposition),
+							aws.ToString(head.CacheControl),
+							normalizeReturnedMeta(head.Metadata),
+						)
+					}
+				} else {
+					_, cobjErr := d.client.CopyObject(ctx, &s3.CopyObjectInput{
+						Bucket:     aws.String(d.config.BucketName),
+						Key:        aws.String(tk.dstKey),
+						CopySource: aws.String(d.copySource(tk.srcKey)),
+					})
+					cerr = mapError("copy_dir", dst, cobjErr)
+				}
+				if cerr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = cerr
+					}
+					errMu.Unlock()
+				}
+			}(task)
+		}
 	}
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
 	}
-	return ctx.Err()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if !found {
+		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+	}
+	return nil
 }
 
 func (d *Driver) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {

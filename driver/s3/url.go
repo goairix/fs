@@ -115,8 +115,7 @@ func (d *Driver) SignGetURL(ctx context.Context, p string, opts ...fs.URLOption)
 		input.ResponseContentType = aws.String(o.ContentType)
 	}
 
-	presigner := s3.NewPresignClient(d.client)
-	res, err := presigner.PresignGetObject(ctx, input, func(po *s3.PresignOptions) {
+	res, err := d.presigner.PresignGetObject(ctx, input, func(po *s3.PresignOptions) {
 		po.Expires = o.Expires
 	})
 	if err != nil {
@@ -151,8 +150,7 @@ func (d *Driver) SignPutURL(ctx context.Context, p string, opts ...fs.URLOption)
 		input.ContentDisposition = aws.String(o.ContentDisposition)
 	}
 
-	presigner := s3.NewPresignClient(d.client)
-	res, err := presigner.PresignPutObject(ctx, input, func(po *s3.PresignOptions) {
+	res, err := d.presigner.PresignPutObject(ctx, input, func(po *s3.PresignOptions) {
 		po.Expires = o.Expires
 	})
 	if err != nil {

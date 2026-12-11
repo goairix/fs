@@ -403,3 +403,31 @@ func TestMinIOGetByteRangeHeaderAndListMultipartsFallback(t *testing.T) {
 		t.Fatalf("ListMultiparts = %+v, want [up-1 mp/report.bin]", ups)
 	}
 }
+
+func TestMinIORemoveKeysEarlyErrorDoesNotLeakGoroutine(t *testing.T) {
+	drv, err := New(Config{
+		Endpoint:        "127.0.0.1:9000",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		BucketName:      "INVALID_BUCKET_NAME!",
+		Location:        "us-east-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	before := runtime.NumGoroutine()
+	for range 20 {
+		// 无效桶名导致 RemoveObjects 未读 objectsCh 即直接返回错误，不应泄漏生产者 goroutine
+		if rerr := drv.removeKeys(ctx, []string{"a.txt", "b.txt", "c.txt"}); rerr == nil {
+			t.Fatal("expected error for invalid bucket name")
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > before+2 {
+		t.Fatalf("removeKeys leaked producer goroutines: before=%d after=%d", before, after)
+	}
+}

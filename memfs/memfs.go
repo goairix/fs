@@ -539,7 +539,9 @@ func (m *memFS) List(ctx context.Context, dir string, opts ...fs.ListOption) (*f
 
 	hasMore := len(all) > o.Limit
 	if hasMore {
-		all = all[:o.Limit]
+		trimmed := make([]fs.ObjectInfo, o.Limit)
+		copy(trimmed, all[:o.Limit])
+		all = trimmed
 	}
 	var nextCursor string
 	if hasMore && len(all) > 0 {
@@ -661,6 +663,8 @@ func (m *memFS) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOpti
 func (m *memFS) Close() error {
 	m.mu.Lock()
 	m.closed = true
+	m.objects = nil
+	m.multiparts = nil
 	m.mu.Unlock()
 	return nil
 }
@@ -761,7 +765,7 @@ func (m *memFS) CompleteMultipart(ctx context.Context, p, uploadID string, parts
 	if len(parts) == 0 {
 		return fs.WrapPathError("complete_multipart", p, fs.ErrInvalidArgument)
 	}
-	var merged bytes.Buffer
+	var totalSize int
 	for i, part := range parts {
 		stored, exists := mp.parts[part.PartNumber]
 		if !exists || stored.etag != part.ETag {
@@ -770,9 +774,12 @@ func (m *memFS) CompleteMultipart(ctx context.Context, p, uploadID string, parts
 		if i < len(parts)-1 && int64(len(stored.data)) < m.minPartSize {
 			return fs.WrapPathError("complete_multipart", p, fmt.Errorf("part %d smaller than minPartSize %d: %w", part.PartNumber, m.minPartSize, fs.ErrInvalidArgument))
 		}
-		merged.Write(stored.data)
+		totalSize += len(stored.data)
 	}
-	data := merged.Bytes()
+	data := make([]byte, 0, totalSize)
+	for _, part := range parts {
+		data = append(data, mp.parts[part.PartNumber].data...)
+	}
 	m.objects[key] = &storedObject{
 		data:               data,
 		contentType:        mp.contentType,

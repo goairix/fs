@@ -44,6 +44,7 @@ type Config struct {
 // Driver 实现 v2 文件系统与全部对象存储可选能力接口。
 type Driver struct {
 	client            *cos.Client
+	ownedHTTPClient   *http.Client
 	bucketURL         *url.URL
 	config            Config
 	scope             fs.PathScope
@@ -76,13 +77,21 @@ func New(conf Config) (*Driver, error) {
 		return nil, err
 	}
 
+	var ownedHTTPClient *http.Client
+	transport := conf.Transport
+	if transport == nil {
+		ownedHTTPClient = &http.Client{
+			Transport: http.DefaultTransport.(*http.Transport).Clone(),
+		}
+		transport = ownedHTTPClient.Transport
+	}
 	httpClient := &http.Client{
 		Transport: &zeroBodyTransport{
 			base: &cos.AuthorizationTransport{
 				SecretID:     conf.SecretID,
 				SecretKey:    conf.SecretKey,
 				SessionToken: conf.SessionToken,
-				Transport:    conf.Transport,
+				Transport:    transport,
 			},
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -93,6 +102,7 @@ func New(conf Config) (*Driver, error) {
 
 	return &Driver{
 		client:            client,
+		ownedHTTPClient:   ownedHTTPClient,
 		bucketURL:         u,
 		config:            conf,
 		scope:             scope,
@@ -117,13 +127,19 @@ func (d *Driver) checkOpen(op, p string) error {
 
 func (d *Driver) Close() error {
 	d.mu.Lock()
+	already := d.closed
 	d.closed = true
 	d.mu.Unlock()
+	if !already && d.ownedHTTPClient != nil {
+		d.ownedHTTPClient.CloseIdleConnections()
+	}
 	return nil
 }
 
 func closeResponse(resp *cos.Response) {
 	if resp != nil && resp.Response != nil && resp.Body != nil {
+		// 排空残余响应体以允许 net/http 复用 HTTP/1.1 Keep-Alive TCP 连接
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 	}
 }
@@ -793,20 +809,89 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		dstKey string
 		size   int64
 	}
-	var tasks []copyTask
+	sem := make(chan struct{}, o.Concurrency)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		found    bool
+	)
 	opt := &cos.BucketGetOptions{Prefix: srcPrefix}
+loop:
 	for {
+		errMu.Lock()
+		failed := firstErr != nil
+		errMu.Unlock()
+		if failed || ctx.Err() != nil {
+			break
+		}
 		res, resp, lerr := d.client.Bucket.Get(ctx, opt)
 		closeResponse(resp)
 		if lerr != nil {
-			return mapError("copy_dir", src, lerr)
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = mapError("copy_dir", src, lerr)
+			}
+			errMu.Unlock()
+			break
 		}
 		if res == nil {
 			break
 		}
 		for _, obj := range res.Contents {
-			dstKey := dstPrefix + strings.TrimPrefix(obj.Key, srcPrefix)
-			tasks = append(tasks, copyTask{srcKey: obj.Key, dstKey: dstKey, size: obj.Size})
+			found = true
+			errMu.Lock()
+			failed = firstErr != nil
+			errMu.Unlock()
+			if failed || ctx.Err() != nil {
+				break loop
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break loop
+			}
+			task := copyTask{
+				srcKey: obj.Key,
+				dstKey: dstPrefix + strings.TrimPrefix(obj.Key, srcPrefix),
+				size:   obj.Size,
+			}
+			wg.Add(1)
+			go func(tk copyTask) {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				var cerr error
+				if tk.size > d.maxSingleCopySize {
+					head, herr := d.client.Object.Head(ctx, tk.srcKey, nil)
+					closeResponse(head)
+					switch {
+					case herr != nil:
+						cerr = mapError("copy_dir", src, herr)
+					case head == nil || head.Response == nil:
+						cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+					default:
+						cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
+							head.Header.Get("Content-Type"),
+							head.Header.Get("Content-Disposition"),
+							head.Header.Get("Cache-Control"),
+							extractCOSMeta(head.Header),
+						)
+					}
+				} else {
+					_, cresp, cobjErr := d.client.Object.Copy(ctx, tk.dstKey, d.copySource(tk.srcKey), nil)
+					closeResponse(cresp)
+					cerr = mapError("copy_dir", dst, cobjErr)
+				}
+				if cerr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = cerr
+					}
+					errMu.Unlock()
+				}
+			}(task)
 		}
 		if !res.IsTruncated {
 			break
@@ -820,66 +905,17 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		}
 		opt.Marker = next
 	}
-	if len(tasks) == 0 {
-		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-	}
-
-	sem := make(chan struct{}, o.Concurrency)
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	for _, task := range tasks {
-		errMu.Lock()
-		failed := firstErr != nil
-		errMu.Unlock()
-		if failed || ctx.Err() != nil {
-			break
-		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(tk copyTask) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			var cerr error
-			if tk.size > d.maxSingleCopySize {
-				head, herr := d.client.Object.Head(ctx, tk.srcKey, nil)
-				closeResponse(head)
-				switch {
-				case herr != nil:
-					cerr = mapError("copy_dir", src, herr)
-				case head == nil || head.Response == nil:
-					cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-				default:
-					cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
-						head.Header.Get("Content-Type"),
-						head.Header.Get("Content-Disposition"),
-						head.Header.Get("Cache-Control"),
-						extractCOSMeta(head.Header),
-					)
-				}
-			} else {
-				_, resp, cobjErr := d.client.Object.Copy(ctx, tk.dstKey, d.copySource(tk.srcKey), nil)
-				closeResponse(resp)
-				cerr = mapError("copy_dir", dst, cobjErr)
-			}
-			if cerr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = cerr
-				}
-				errMu.Unlock()
-			}
-		}(task)
-	}
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
 	}
-	return ctx.Err()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if !found {
+		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+	}
+	return nil
 }
 
 func (d *Driver) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {

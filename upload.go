@@ -65,24 +65,50 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 		return po
 	}
 
-	// 按需增长读取最多 partSize+1 字节，避免对小流一次性分配整个 8 MiB 缓冲
-	var firstBuf bytes.Buffer
-	if _, err := io.Copy(&firstBuf, io.LimitReader(r, partSize+1)); err != nil {
-		return err
+	// 快速路径：调用方已提供精确长度且不超过单分片，直接零缓冲流式透传 Put
+	if o.ContentLength >= 0 && o.ContentLength <= partSize {
+		return fsys.Put(ctx, p, r, putOptsFrom(o.ContentLength)...)
 	}
-	firstBytes := firstBuf.Bytes()
 
-	// 整个流不超过一个分片：带精确 Content-Length 单次 Put 即可完成
-	if int64(len(firstBytes)) <= partSize {
+	// 读取最多 partSize 字节（绝不读 partSize+1，避免 bytes.Buffer 为多出的 1 字节从 8 MiB 倍增到 16 MiB）
+	var firstBytes []byte
+	if o.ContentLength > partSize {
+		// 已知超过单分片：直接精确分配 partSize，零重分配
+		buf := make([]byte, partSize)
+		rn, rerr := io.ReadFull(r, buf)
+		if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+			return rerr
+		}
+		firstBytes = buf[:rn]
+	} else {
+		// 未知长度：按需增长读取，上限精确为 partSize，小流不预分配 8 MiB
+		var firstBuf bytes.Buffer
+		if _, err := io.Copy(&firstBuf, io.LimitReader(r, partSize)); err != nil {
+			return err
+		}
+		firstBytes = firstBuf.Bytes()
+	}
+
+	// 未读满一整片：已到 EOF，带精确 Content-Length 单次 Put 即可完成
+	if int64(len(firstBytes)) < partSize {
 		return fsys.Put(ctx, p, bytes.NewReader(firstBytes), putOptsFrom(int64(len(firstBytes)))...)
 	}
 
-	part1Data := firstBytes[:partSize]
-	peek := [1]byte{firstBytes[partSize]}
+	// 恰好读满 partSize：单独探测 1 字节判断是否还有后续数据
+	var peek [1]byte
+	pn, perr := io.ReadFull(r, peek[:])
+	if perr != nil && !errors.Is(perr, io.EOF) && !errors.Is(perr, io.ErrUnexpectedEOF) {
+		return perr
+	}
+	if pn == 0 {
+		return fsys.Put(ctx, p, bytes.NewReader(firstBytes), putOptsFrom(int64(len(firstBytes)))...)
+	}
+
+	part1Data := firstBytes
 
 	uploader, ok := AsMultipartUploader(fsys)
 	if !ok {
-		combined := io.MultiReader(bytes.NewReader(firstBytes), r)
+		combined := io.MultiReader(bytes.NewReader(firstBytes), bytes.NewReader(peek[:]), r)
 		return fsys.Put(ctx, p, combined, putOptsFrom(o.ContentLength)...)
 	}
 

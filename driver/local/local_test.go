@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -252,5 +253,31 @@ func TestLocalAbortMultipartWrongPathDoesNotAffectOwner(t *testing.T) {
 	}
 	if err = up.AbortMultipart(ctx, "real/file.bin", id); err != nil {
 		t.Fatalf("AbortMultipart(real path): %v", err)
+	}
+}
+
+func TestLocalListClipsBackingArray(t *testing.T) {
+	ctx := context.Background()
+	d, err := local.New(local.Config{RootPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	for i := range 20 {
+		name := fmt.Sprintf("item_%02d.txt", i)
+		if err = d.Put(ctx, name, strings.NewReader("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := d.List(ctx, "", fs.WithLimit(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.HasMore || len(res.Items) != 3 {
+		t.Fatalf("unexpected ListResult: %+v", res)
+	}
+	if cap(res.Items) != 3 {
+		t.Fatalf("List pinned backing array: cap=%d, want 3", cap(res.Items))
 	}
 }

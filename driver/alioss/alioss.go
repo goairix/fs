@@ -745,91 +745,111 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		dstKey string
 		size   int64
 	}
-	var tasks []copyTask
-	paginator := d.client.NewListObjectsV2Paginator(&oss.ListObjectsV2Request{
-		Bucket: oss.Ptr(d.config.BucketName),
-		Prefix: oss.Ptr(srcPrefix),
-	})
-	for paginator.HasNext() {
-		out, lerr := paginator.NextPage(ctx)
-		if lerr != nil {
-			return mapError("copy_dir", src, lerr)
-		}
-		if out == nil {
-			continue
-		}
-		for _, obj := range out.Contents {
-			k := oss.ToString(obj.Key)
-			dstKey := dstPrefix + strings.TrimPrefix(k, srcPrefix)
-			tasks = append(tasks, copyTask{srcKey: k, dstKey: dstKey, size: obj.Size})
-		}
-	}
-	if len(tasks) == 0 {
-		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-	}
-
 	sem := make(chan struct{}, o.Concurrency)
 	var (
 		wg       sync.WaitGroup
 		errMu    sync.Mutex
 		firstErr error
+		found    bool
 	)
-	for _, task := range tasks {
+	paginator := d.client.NewListObjectsV2Paginator(&oss.ListObjectsV2Request{
+		Bucket: oss.Ptr(d.config.BucketName),
+		Prefix: oss.Ptr(srcPrefix),
+	})
+loop:
+	for paginator.HasNext() {
 		errMu.Lock()
 		failed := firstErr != nil
 		errMu.Unlock()
 		if failed || ctx.Err() != nil {
 			break
 		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(tk copyTask) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			var cerr error
-			if tk.size > d.maxSingleCopySize {
-				head, herr := d.client.HeadObject(ctx, &oss.HeadObjectRequest{
-					Bucket: oss.Ptr(d.config.BucketName),
-					Key:    oss.Ptr(tk.srcKey),
-				})
-				switch {
-				case herr != nil:
-					cerr = mapError("copy_dir", src, herr)
-				case head == nil:
-					cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-				default:
-					cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
-						oss.ToString(head.ContentType),
-						oss.ToString(head.ContentDisposition),
-						oss.ToString(head.CacheControl),
-						normalizeReturnedMeta(head.Metadata),
-					)
-				}
-			} else {
-				_, cobjErr := d.client.CopyObject(ctx, &oss.CopyObjectRequest{
-					Bucket:       oss.Ptr(d.config.BucketName),
-					Key:          oss.Ptr(tk.dstKey),
-					SourceBucket: oss.Ptr(d.config.BucketName),
-					SourceKey:    oss.Ptr(tk.srcKey),
-				})
-				cerr = mapError("copy_dir", dst, cobjErr)
+		out, lerr := paginator.NextPage(ctx)
+		if lerr != nil {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = mapError("copy_dir", src, lerr)
 			}
-			if cerr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = cerr
-				}
-				errMu.Unlock()
+			errMu.Unlock()
+			break
+		}
+		if out == nil {
+			continue
+		}
+		for _, obj := range out.Contents {
+			found = true
+			errMu.Lock()
+			failed = firstErr != nil
+			errMu.Unlock()
+			if failed || ctx.Err() != nil {
+				break loop
 			}
-		}(task)
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break loop
+			}
+			k := oss.ToString(obj.Key)
+			task := copyTask{
+				srcKey: k,
+				dstKey: dstPrefix + strings.TrimPrefix(k, srcPrefix),
+				size:   obj.Size,
+			}
+			wg.Add(1)
+			go func(tk copyTask) {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				var cerr error
+				if tk.size > d.maxSingleCopySize {
+					head, herr := d.client.HeadObject(ctx, &oss.HeadObjectRequest{
+						Bucket: oss.Ptr(d.config.BucketName),
+						Key:    oss.Ptr(tk.srcKey),
+					})
+					switch {
+					case herr != nil:
+						cerr = mapError("copy_dir", src, herr)
+					case head == nil:
+						cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+					default:
+						cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
+							oss.ToString(head.ContentType),
+							oss.ToString(head.ContentDisposition),
+							oss.ToString(head.CacheControl),
+							normalizeReturnedMeta(head.Metadata),
+						)
+					}
+				} else {
+					_, cobjErr := d.client.CopyObject(ctx, &oss.CopyObjectRequest{
+						Bucket:       oss.Ptr(d.config.BucketName),
+						Key:          oss.Ptr(tk.dstKey),
+						SourceBucket: oss.Ptr(d.config.BucketName),
+						SourceKey:    oss.Ptr(tk.srcKey),
+					})
+					cerr = mapError("copy_dir", dst, cobjErr)
+				}
+				if cerr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = cerr
+					}
+					errMu.Unlock()
+				}
+			}(task)
+		}
 	}
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
 	}
-	return ctx.Err()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if !found {
+		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+	}
+	return nil
 }
 
 func (d *Driver) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {

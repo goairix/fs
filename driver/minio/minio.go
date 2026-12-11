@@ -26,6 +26,7 @@ const (
 	defaultMaxSingleCopySize = 5 << 30  // 5 GiB
 	defaultComposePartSize   = 64 << 20 // 64 MiB
 	unknownSizePartSize      = 16 << 20 // 16 MiB（避免 minio-go 默认按 5 TiB 分配 ~550 MiB 缓冲）
+	maxDeleteBatchSize       = 1000
 )
 
 // Config 配置 MinIO 驱动。
@@ -421,11 +422,15 @@ func (d *Driver) removeKeys(ctx context.Context, keys []string) error {
 		return nil
 	}
 	objectsCh := make(chan minio.ObjectInfo)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		defer close(objectsCh)
 		for _, k := range keys {
 			select {
 			case objectsCh <- minio.ObjectInfo{Key: k}:
+			case <-done:
+				return
 			case <-ctx.Done():
 				return
 			}
@@ -692,14 +697,24 @@ func (d *Driver) DeleteDir(ctx context.Context, dir string, opts ...fs.DirOption
 		for range ch {
 		}
 	}()
-	var keys []string
+	// 按批流式删除，避免超大目录将全部 key 缓存在内存中
+	batch := make([]string, 0, maxDeleteBatchSize)
 	for obj := range ch {
 		if obj.Err != nil {
 			return mapError("delete_dir", dir, obj.Err)
 		}
-		keys = append(keys, obj.Key)
+		batch = append(batch, obj.Key)
+		if len(batch) >= maxDeleteBatchSize {
+			if derr := d.removeKeys(ctx, batch); derr != nil {
+				return derr
+			}
+			batch = batch[:0]
+		}
 	}
-	return d.removeKeys(ctx, keys)
+	if len(batch) > 0 {
+		return d.removeKeys(ctx, batch)
+	}
+	return nil
 }
 
 func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {
@@ -742,32 +757,41 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		for range ch {
 		}
 	}()
-	var tasks []copyTask
-	for obj := range ch {
-		if obj.Err != nil {
-			return mapError("copy_dir", src, obj.Err)
-		}
-		dstKey := dstPrefix + strings.TrimPrefix(obj.Key, srcPrefix)
-		tasks = append(tasks, copyTask{srcKey: obj.Key, dstKey: dstKey, size: obj.Size})
-	}
-	if len(tasks) == 0 {
-		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-	}
 
 	sem := make(chan struct{}, o.Concurrency)
 	var (
 		wg       sync.WaitGroup
 		errMu    sync.Mutex
 		firstErr error
+		found    bool
 	)
-	for _, task := range tasks {
+loop:
+	for obj := range ch {
+		if obj.Err != nil {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = mapError("copy_dir", src, obj.Err)
+			}
+			errMu.Unlock()
+			break
+		}
+		found = true
 		errMu.Lock()
 		failed := firstErr != nil
 		errMu.Unlock()
 		if failed || ctx.Err() != nil {
 			break
 		}
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
+		}
+		task := copyTask{
+			srcKey: obj.Key,
+			dstKey: dstPrefix + strings.TrimPrefix(obj.Key, srcPrefix),
+			size:   obj.Size,
+		}
 		wg.Add(1)
 		go func(tk copyTask) {
 			defer func() {
@@ -802,7 +826,13 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 	if firstErr != nil {
 		return firstErr
 	}
-	return ctx.Err()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if !found {
+		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+	}
+	return nil
 }
 
 func (d *Driver) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {

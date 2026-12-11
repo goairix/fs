@@ -164,3 +164,31 @@ func TestUploadAutoGrowsPartSizeForHugeContentLength(t *testing.T) {
 		t.Fatalf("partSize %d cannot cover 100 GiB in %d parts", got, fs.MaxMultipartParts)
 	}
 }
+
+type directStreamFS struct {
+	fs.FS
+	gotReader io.Reader
+	gotLength int64
+}
+
+func (d *directStreamFS) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutOption) error {
+	o := fs.ApplyPutOptions(opts...)
+	d.gotReader = r
+	d.gotLength = o.ContentLength
+	return d.FS.Put(ctx, p, r, opts...)
+}
+
+func TestUploadKnownSmallContentLengthStreamsDirectly(t *testing.T) {
+	ctx := context.Background()
+	spy := &directStreamFS{FS: memfs.New()}
+	src := strings.NewReader("known-small-stream")
+	if err := fs.Upload(ctx, spy, "direct.txt", src, fs.WithContentLength(int64(src.Len()))); err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+	if spy.gotReader != src {
+		t.Fatalf("expected Upload with known ContentLength <= partSize to pass reader directly without buffering")
+	}
+	if spy.gotLength != int64(len("known-small-stream")) {
+		t.Fatalf("got ContentLength = %d, want %d", spy.gotLength, len("known-small-stream"))
+	}
+}

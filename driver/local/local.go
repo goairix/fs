@@ -520,13 +520,16 @@ func (d *localFS) List(ctx context.Context, dir string, opts ...fs.ListOption) (
 			if entry.IsDir() {
 				return nil
 			}
-			info, ierr := entry.Info()
-			if ierr != nil {
-				return ierr
-			}
 			logical, ok := d.scope.FromBackend(walkPath)
 			if !ok || logical == "" {
 				return nil
+			}
+			if o.Cursor != "" && logical <= o.Cursor {
+				return nil
+			}
+			info, ierr := entry.Info()
+			if ierr != nil {
+				return ierr
 			}
 			all = append(all, *d.toObjectInfo(logical, info))
 			return nil
@@ -555,12 +558,15 @@ func (d *localFS) List(ctx context.Context, dir string, opts ...fs.ListOption) (
 			if isReservedPath(childBackend) {
 				continue
 			}
-			info, ierr := entry.Info()
-			if ierr != nil {
-				continue
-			}
 			logical, ok := d.scope.FromBackend(childBackend)
 			if !ok || logical == "" {
+				continue
+			}
+			if o.Cursor != "" && logical <= o.Cursor {
+				continue
+			}
+			info, ierr := entry.Info()
+			if ierr != nil {
 				continue
 			}
 			all = append(all, *d.toObjectInfo(logical, info))
@@ -571,24 +577,20 @@ func (d *localFS) List(ctx context.Context, dir string, opts ...fs.ListOption) (
 		return all[i].Path < all[j].Path
 	})
 
-	filtered := all
-	if o.Cursor != "" {
-		idx := sort.Search(len(all), func(i int) bool {
-			return all[i].Path > o.Cursor
-		})
-		filtered = all[idx:]
-	}
-
-	hasMore := len(filtered) > o.Limit
+	hasMore := len(all) > o.Limit
+	var items []fs.ObjectInfo
 	if hasMore {
-		filtered = filtered[:o.Limit]
+		items = make([]fs.ObjectInfo, o.Limit)
+		copy(items, all[:o.Limit])
+	} else {
+		items = all
 	}
 	var nextCursor string
-	if hasMore && len(filtered) > 0 {
-		nextCursor = filtered[len(filtered)-1].Path
+	if hasMore && len(items) > 0 {
+		nextCursor = items[len(items)-1].Path
 	}
 	return &fs.ListResult{
-		Items:      filtered,
+		Items:      items,
 		NextCursor: nextCursor,
 		HasMore:    hasMore,
 	}, nil
@@ -692,6 +694,7 @@ func (d *localFS) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOp
 		errMu    sync.Mutex
 		firstErr error
 	)
+loop:
 	for _, item := range files {
 		errMu.Lock()
 		failed := firstErr != nil
@@ -699,7 +702,11 @@ func (d *localFS) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOp
 		if failed || ctx.Err() != nil {
 			break
 		}
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
+		}
 		wg.Add(1)
 		go func(it copyItem) {
 			defer func() {

@@ -804,23 +804,98 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		dstKey string
 		size   int64
 	}
-	var tasks []copyTask
+	sem := make(chan struct{}, o.Concurrency)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		found    bool
+	)
 	input := &obs.ListObjectsInput{Bucket: d.config.BucketName}
 	input.Prefix = srcPrefix
+loop:
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
+		errMu.Lock()
+		failed := firstErr != nil
+		errMu.Unlock()
+		if failed || ctx.Err() != nil {
+			break
 		}
 		out, lerr := d.client.ListObjects(input)
 		if lerr != nil {
-			return mapError("copy_dir", src, lerr)
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = mapError("copy_dir", src, lerr)
+			}
+			errMu.Unlock()
+			break
 		}
 		if out == nil {
 			break
 		}
 		for _, obj := range out.Contents {
-			dstKey := dstPrefix + strings.TrimPrefix(obj.Key, srcPrefix)
-			tasks = append(tasks, copyTask{srcKey: obj.Key, dstKey: dstKey, size: obj.Size})
+			found = true
+			errMu.Lock()
+			failed = firstErr != nil
+			errMu.Unlock()
+			if failed || ctx.Err() != nil {
+				break loop
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break loop
+			}
+			task := copyTask{
+				srcKey: obj.Key,
+				dstKey: dstPrefix + strings.TrimPrefix(obj.Key, srcPrefix),
+				size:   obj.Size,
+			}
+			wg.Add(1)
+			go func(tk copyTask) {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				if cerr := ctx.Err(); cerr != nil {
+					return
+				}
+				var cerr error
+				if tk.size > d.maxSingleCopySize {
+					head, herr := d.client.GetObjectMetadata(&obs.GetObjectMetadataInput{
+						Bucket: d.config.BucketName,
+						Key:    tk.srcKey,
+					})
+					switch {
+					case herr != nil:
+						cerr = mapError("copy_dir", src, herr)
+					case head == nil:
+						cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+					default:
+						cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
+							head.ContentType,
+							head.ContentDisposition,
+							head.CacheControl,
+							normalizeReturnedMeta(head.Metadata),
+						)
+					}
+				} else {
+					cpInput := &obs.CopyObjectInput{}
+					cpInput.Bucket = d.config.BucketName
+					cpInput.Key = tk.dstKey
+					cpInput.CopySourceBucket = d.config.BucketName
+					cpInput.CopySourceKey = tk.srcKey
+					_, cobjErr := d.client.CopyObject(cpInput)
+					cerr = mapError("copy_dir", dst, cobjErr)
+				}
+				if cerr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = cerr
+					}
+					errMu.Unlock()
+				}
+			}(task)
 		}
 		if !out.IsTruncated {
 			break
@@ -834,75 +909,17 @@ func (d *Driver) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpt
 		}
 		input.Marker = next
 	}
-	if len(tasks) == 0 {
-		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-	}
-
-	sem := make(chan struct{}, o.Concurrency)
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	for _, task := range tasks {
-		errMu.Lock()
-		failed := firstErr != nil
-		errMu.Unlock()
-		if failed || ctx.Err() != nil {
-			break
-		}
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(tk copyTask) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			if cerr := ctx.Err(); cerr != nil {
-				return
-			}
-			var cerr error
-			if tk.size > d.maxSingleCopySize {
-				head, herr := d.client.GetObjectMetadata(&obs.GetObjectMetadataInput{
-					Bucket: d.config.BucketName,
-					Key:    tk.srcKey,
-				})
-				switch {
-				case herr != nil:
-					cerr = mapError("copy_dir", src, herr)
-				case head == nil:
-					cerr = fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
-				default:
-					cerr = d.copyMultipart(ctx, "copy_dir", dst, tk.srcKey, tk.dstKey, tk.size,
-						head.ContentType,
-						head.ContentDisposition,
-						head.CacheControl,
-						normalizeReturnedMeta(head.Metadata),
-					)
-				}
-			} else {
-				cpInput := &obs.CopyObjectInput{}
-				cpInput.Bucket = d.config.BucketName
-				cpInput.Key = tk.dstKey
-				cpInput.CopySourceBucket = d.config.BucketName
-				cpInput.CopySourceKey = tk.srcKey
-				_, cobjErr := d.client.CopyObject(cpInput)
-				cerr = mapError("copy_dir", dst, cobjErr)
-			}
-			if cerr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = cerr
-				}
-				errMu.Unlock()
-			}
-		}(task)
-	}
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
 	}
-	return ctx.Err()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if !found {
+		return fs.WrapPathError("copy_dir", src, fs.ErrNotFound)
+	}
+	return nil
 }
 
 func (d *Driver) MoveDir(ctx context.Context, src, dst string, opts ...fs.DirOption) error {
