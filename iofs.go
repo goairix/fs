@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	iofs "io/fs"
+	"math"
 	"path"
 	"sort"
 	"time"
@@ -66,13 +67,11 @@ func (a *iofsAdapter) Open(name string) (iofs.File, error) {
 			info:    objectFileInfo{info: *info},
 		}, nil
 	}
-	rc, err := a.fsys.Get(a.ctx, logical)
-	if err != nil {
-		return nil, &iofs.PathError{Op: "open", Path: name, Err: err}
-	}
 	return &iofsRegFile{
-		rc:   rc,
-		info: objectFileInfo{info: *info},
+		adapter: a,
+		name:    name,
+		logical: logical,
+		info:    objectFileInfo{info: *info},
 	}, nil
 }
 
@@ -125,13 +124,93 @@ func (a *iofsAdapter) ReadDir(name string) ([]iofs.DirEntry, error) {
 }
 
 type iofsRegFile struct {
-	rc   io.ReadCloser
-	info objectFileInfo
+	adapter *iofsAdapter
+	name    string
+	logical string
+	info    objectFileInfo
+	rc      io.ReadCloser
+	offset  int64
+	closed  bool
 }
 
+var (
+	_ iofs.File = (*iofsRegFile)(nil)
+	_ io.Seeker = (*iofsRegFile)(nil)
+)
+
 func (f *iofsRegFile) Stat() (iofs.FileInfo, error) { return f.info, nil }
-func (f *iofsRegFile) Read(p []byte) (int, error)   { return f.rc.Read(p) }
-func (f *iofsRegFile) Close() error                 { return f.rc.Close() }
+
+func (f *iofsRegFile) Read(p []byte) (int, error) {
+	if f.closed {
+		return 0, &iofs.PathError{Op: "read", Path: f.name, Err: iofs.ErrClosed}
+	}
+	if f.offset >= f.info.Size() {
+		return 0, io.EOF
+	}
+	if f.rc == nil {
+		var (
+			rc  io.ReadCloser
+			err error
+		)
+		if f.offset > 0 {
+			rc, err = f.adapter.fsys.Get(f.adapter.ctx, f.logical, WithRange(f.offset, -1))
+		} else {
+			rc, err = f.adapter.fsys.Get(f.adapter.ctx, f.logical)
+		}
+		if err != nil {
+			return 0, &iofs.PathError{Op: "read", Path: f.name, Err: err}
+		}
+		f.rc = rc
+	}
+	n, err := f.rc.Read(p)
+	f.offset += int64(n)
+	return n, err
+}
+
+func (f *iofsRegFile) Seek(offset int64, whence int) (int64, error) {
+	if f.closed {
+		return 0, &iofs.PathError{Op: "seek", Path: f.name, Err: iofs.ErrClosed}
+	}
+	var base int64
+	switch whence {
+	case io.SeekStart:
+		base = 0
+	case io.SeekCurrent:
+		base = f.offset
+	case io.SeekEnd:
+		base = f.info.Size()
+	default:
+		return 0, &iofs.PathError{Op: "seek", Path: f.name, Err: iofs.ErrInvalid}
+	}
+	if (offset > 0 && base > math.MaxInt64-offset) || (offset < 0 && base < math.MinInt64-offset) {
+		return 0, &iofs.PathError{Op: "seek", Path: f.name, Err: iofs.ErrInvalid}
+	}
+	next := base + offset
+	if next < 0 {
+		return 0, &iofs.PathError{Op: "seek", Path: f.name, Err: iofs.ErrInvalid}
+	}
+	if next != f.offset {
+		if f.rc != nil {
+			_ = f.rc.Close()
+			f.rc = nil
+		}
+		f.offset = next
+	}
+	return f.offset, nil
+}
+
+func (f *iofsRegFile) Close() error {
+	if f.closed {
+		return nil
+	}
+	f.closed = true
+	if f.rc != nil {
+		rc := f.rc
+		f.rc = nil
+		return rc.Close()
+	}
+	return nil
+}
 
 type iofsDirFile struct {
 	adapter *iofsAdapter
