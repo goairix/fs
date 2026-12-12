@@ -156,7 +156,7 @@ type FS interface {
 
 | 驱动 | `FS` | `MultipartUploader` | `URLResolver` | `URLSigner` | `MetadataUpdater` | `BatchDeleter` | `NativeFileFS` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `memfs` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| `memfs` | ✅ | ✅ | ✅（模拟） | ✅（模拟） | ✅ | ✅ | ❌ |
 | `driver/local` | ✅ | ✅ | 条件（`BaseURL != ""`） | ❌ | ❌ | ✅ | ✅ |
 | `driver/s3/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `driver/minio/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
@@ -315,7 +315,9 @@ type Config struct {
 
 ### 6.2 内存文件系统（`github.com/goairix/fs/v2/memfs`）
 
-纯内存、并发安全的参考实现，支持 `FS`、`MultipartUploader`、`MetadataUpdater`、`BatchDeleter`，可直接替代 mock 用于业务单元测试。
+纯内存、并发安全的参考实现，支持 `FS`、`MultipartUploader`、`URLResolver`、`URLSigner`、`MetadataUpdater`、`BatchDeleter`，可直接替代 mock 用于业务单元测试。
+
+> `memfs` 的 `URL` / `SignGetURL` / `SignPutURL` 仅生成格式正确、可被 `ParsePath` 反解的**模拟地址**（签名参数为占位值），用于测试 URL 相关业务逻辑，不能通过 HTTP 真实访问。
 
 ### 6.3 AWS S3 与 S3 兼容存储（`github.com/goairix/fs/driver/s3/v2`）
 

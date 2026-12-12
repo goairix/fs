@@ -131,7 +131,7 @@ raw, err := iofs.ReadFile(stdFS, "docs/hello.txt")
 
 | 驱动 | `FS` | `MultipartUploader` | `URLResolver` | `URLSigner` | `MetadataUpdater` | `BatchDeleter` | `NativeFileFS` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `memfs` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| `memfs` | ✅ | ✅ | ✅（模拟） | ✅（模拟） | ✅ | ✅ | ❌ |
 | `driver/local` | ✅ | ✅ | 条件（`BaseURL != ""`） | ❌ | ❌ | ✅ | ✅ |
 | `driver/s3/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `driver/minio/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
