@@ -51,15 +51,10 @@ jobs:
       - name: Configure Go workspace for multi-module testing
         run: |
           go work init .
-          go work edit -replace "github.com/goairix/fs/v2=."
           for mod in driver/*/go.mod observability/*/go.mod; do
             [ -f "$mod" ] || continue
             dir=$(dirname "$mod")
             go work use "./$dir"
-            mod_path=$(awk '$1 == "module" { print $2; exit }' "$mod")
-            if [ -n "$mod_path" ]; then
-              go work edit -replace "${mod_path}=./$dir"
-            fi
           done
           if [ -f examples/go.mod ]; then
             go work use ./examples
