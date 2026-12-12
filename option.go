@@ -87,6 +87,14 @@ type CopyBetweenOptions struct {
 	PreserveMetadata bool
 }
 
+// DownloadOptions 并发分片下载解析后的选项。
+type DownloadOptions struct {
+	PartSize    int64
+	Concurrency int
+	Resume      bool
+	Progress    ProgressFunc
+}
+
 // 操作级 Option 接口。
 type (
 	PutOption           interface{ applyPut(*PutOptions) }
@@ -99,6 +107,7 @@ type (
 	MetadataOption      interface{ applyMetadata(*MetadataOptions) }
 	UploadOption        interface{ applyUpload(*UploadOptions) }
 	CopyBetweenOption   interface{ applyCopyBetween(*CopyBetweenOptions) }
+	DownloadOption      interface{ applyDownload(*DownloadOptions) }
 )
 
 // ContentTypeOption 设置对象的 Content-Type。
@@ -248,6 +257,7 @@ type PartSizeOption int64
 
 func (o PartSizeOption) applyUpload(opts *UploadOptions)           { opts.PartSize = int64(o) }
 func (o PartSizeOption) applyCopyBetween(opts *CopyBetweenOptions) { opts.PartSize = int64(o) }
+func (o PartSizeOption) applyDownload(opts *DownloadOptions)       { opts.PartSize = int64(o) }
 
 // WithPartSize 指定分片大小（上传默认 8 MiB 且不小于 5 MiB；下载默认 8 MiB 且允许小于 5 MiB）。
 func WithPartSize(n int64) PartSizeOption { return PartSizeOption(n) }
@@ -268,6 +278,7 @@ type ProgressOption struct{ fn ProgressFunc }
 
 func (o ProgressOption) applyUpload(opts *UploadOptions)           { opts.Progress = o.fn }
 func (o ProgressOption) applyCopyBetween(opts *CopyBetweenOptions) { opts.Progress = o.fn }
+func (o ProgressOption) applyDownload(opts *DownloadOptions)       { opts.Progress = o.fn }
 
 // WithProgress 为流式传输注册进度回调。
 func WithProgress(fn ProgressFunc) ProgressOption { return ProgressOption{fn: fn} }
@@ -291,6 +302,22 @@ func (o PreserveMetadataOption) applyCopyBetween(opts *CopyBetweenOptions) {
 func WithPreserveMetadata(preserve bool) PreserveMetadataOption {
 	return PreserveMetadataOption(preserve)
 }
+
+// DownloadConcurrencyOption 指定并发分片下载的并发数。
+type DownloadConcurrencyOption int
+
+func (o DownloadConcurrencyOption) applyDownload(opts *DownloadOptions) { opts.Concurrency = int(o) }
+
+// WithDownloadConcurrency 指定并发分片下载数（默认 4）。
+func WithDownloadConcurrency(n int) DownloadConcurrencyOption { return DownloadConcurrencyOption(n) }
+
+// ResumeOption 指定 DownloadToFile 是否启用本地断点续传。
+type ResumeOption bool
+
+func (o ResumeOption) applyDownload(opts *DownloadOptions) { opts.Resume = bool(o) }
+
+// WithResume 指定 DownloadToFile 是否启用基于 ETag/Size 校验的断点续传（默认 false）。
+func WithResume(enable bool) ResumeOption { return ResumeOption(enable) }
 
 // ApplyPutOptions 解析 PutOption 列表。
 func ApplyPutOptions(opts ...PutOption) PutOptions {
@@ -432,6 +459,27 @@ func ApplyCopyBetweenOptions(opts ...CopyBetweenOption) CopyBetweenOptions {
 	}
 	if res.PartSize < MinPartSize {
 		res.PartSize = MinPartSize
+	}
+	if res.Concurrency <= 0 {
+		res.Concurrency = DefaultConcurrency
+	}
+	return res
+}
+
+// ApplyDownloadOptions 解析 DownloadOption 列表。
+// 下载分片大小默认 8 MiB（<= 0 回退默认），不套用上传的 5 MiB MinPartSize 下限。
+func ApplyDownloadOptions(opts ...DownloadOption) DownloadOptions {
+	res := DownloadOptions{
+		PartSize:    DefaultPartSize,
+		Concurrency: DefaultConcurrency,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt.applyDownload(&res)
+		}
+	}
+	if res.PartSize <= 0 {
+		res.PartSize = DefaultPartSize
 	}
 	if res.Concurrency <= 0 {
 		res.Concurrency = DefaultConcurrency
