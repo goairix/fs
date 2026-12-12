@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MSG_FILE="${1:-}"
+[[ -f "$MSG_FILE" ]] || exit 0
+
+# 读取首行非注释标题
+subject="$(grep -v '^[[:space:]]*#' "$MSG_FILE" | head -n 1 || true)"
+[[ -n "$subject" ]] || {
+    echo "ERROR: commit message cannot be empty" >&2
+    exit 1
+}
+
+# 放行 Git 自动生成的 Merge / Revert / fixup / squash 提交
+auto_re='^(Merge |Revert "|fixup! |squash! )'
+if [[ "$subject" =~ $auto_re ]]; then
+    exit 0
+fi
+
+# 校验 Conventional Commits 格式（与 .github/scripts/release.sh 变更日志自动分类对齐）
+cc_re='^(feat|fix|perf|refactor|docs|chore|test|ci|build|style|revert)(\([a-zA-Z0-9_.,/-]+\))?!?: .+'
+if [[ ! "$subject" =~ $cc_re ]]; then
+    cat >&2 <<EOF
+ERROR: commit subject does not follow Conventional Commits:
+  ${subject}
+
+Expected format:
+  <type>[(scope)][!]: <description>
+
+Allowed types:
+  feat, fix, perf, refactor, docs, chore, test, ci, build, style, revert
+
+Examples:
+  feat(fs): add fs.Sub multi-tenant view
+  fix(s3): send Content-MD5 for DeleteObjects on custom endpoints
+  chore(hooks): migrate git hooks to .githooks
+EOF
+    exit 1
+fi

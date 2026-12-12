@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+PASS=true
+
+# 读取全部暂存变更路径（新增/复制/修改）
+staged_all="$(git diff --cached --name-only --diff-filter=ACM || true)"
+if [[ -z "$staged_all" ]]; then
+    exit 0
+fi
+
+# 1. 防止误提交本地密钥文件 (.env*)
+while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    case "$f" in
+        .env|.env.*|*/.env|*/.env.*)
+            if [[ "$f" != *.example ]]; then
+                echo "ERROR: refusing to commit environment/secret file: $f" >&2
+                PASS=false
+            fi
+            ;;
+    esac
+done <<< "$staged_all"
+
+# 2. 只要涉及 .go 或 go.mod，始终校验根模块零依赖与全仓库禁止 replace
+staged_go="$(printf '%s\n' "$staged_all" | grep '\.go$' || true)"
+staged_gomod="$(printf '%s\n' "$staged_all" | grep -E '(^|/)go\.(mod|sum)$' || true)"
+
+if [[ -n "$staged_go" || -n "$staged_gomod" ]]; then
+    if grep -qE '^[[:space:]]*require([[:space:]]|\()' go.mod; then
+        echo "ERROR: root go.mod must not have any external require" >&2
+        PASS=false
+    fi
+    for mod in go.mod driver/*/go.mod observability/*/go.mod examples/go.mod; do
+        [[ -f "$mod" ]] || continue
+        if grep -qE '^[[:space:]]*replace([[:space:]]|\()' "$mod"; then
+            echo "ERROR: $mod must not contain replace directives" >&2
+            PASS=false
+        fi
+    done
+fi
+
+# 3. 格式化暂存的 .go 文件（保护部分暂存 git add -p，绝不误把未暂存改动带入提交）
+if $PASS && [[ -n "$staged_go" ]]; then
+    GOIMPORTS_BIN="$(command -v goimports || true)"
+    while IFS= read -r file; do
+        [[ -z "$file" || ! -f "$file" ]] && continue
+        if ! git diff --quiet -- "$file"; then
+            echo "ERROR: $file has both staged and unstaged changes; stage or stash before committing so formatting does not mix changes" >&2
+            PASS=false
+            continue
+        fi
+        if [[ -n "$GOIMPORTS_BIN" ]]; then
+            "$GOIMPORTS_BIN" -w "$file" || { PASS=false; break; }
+        fi
+        gofmt -w "$file" || { PASS=false; break; }
+        git add "$file"
+    done <<< "$staged_go"
+fi
+
+# 4. 增量模块静态检查：改动根模块时检查全部模块；仅改动某子模块时只检查受影响模块
+if $PASS && [[ -n "$staged_go" || -n "$staged_gomod" ]]; then
+    SHADOW_BIN="$(command -v shadow || true)"
+    LINT_BIN="$(command -v golangci-lint || true)"
+
+    check_module() {
+        local dir="$1"
+        local gowork_mode="$2"
+        echo "Checking module: $dir"
+        if [[ -n "$gowork_mode" ]]; then
+            (cd "$dir" && GOWORK="$gowork_mode" go vet ./...) || return 1
+            if [[ -n "$SHADOW_BIN" ]]; then
+                (cd "$dir" && GOWORK="$gowork_mode" go vet -vettool="$SHADOW_BIN" ./...) || return 1
+            fi
+            if [[ -n "$LINT_BIN" ]]; then
+                (cd "$dir" && GOWORK="$gowork_mode" "$LINT_BIN" run) || return 1
+            fi
+        else
+            (cd "$dir" && go vet ./...) || return 1
+            if [[ -n "$SHADOW_BIN" ]]; then
+                (cd "$dir" && go vet -vettool="$SHADOW_BIN" ./...) || return 1
+            fi
+            if [[ -n "$LINT_BIN" ]]; then
+                (cd "$dir" && "$LINT_BIN" run) || return 1
+            fi
+        fi
+    }
+
+    root_touched=false
+    examples_touched=false
+    touched_submods=""
+
+    while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        case "$f" in
+            driver/local/*)
+                root_touched=true
+                ;;
+            driver/*/*)
+                sub="$(printf '%s' "$f" | cut -d/ -f1-2)"
+                if [[ -f "${sub}/go.mod" ]]; then
+                    touched_submods="${touched_submods}${sub}"$'\n'
+                    examples_touched=true
+                else
+                    root_touched=true
+                fi
+                ;;
+            observability/*/*)
+                sub="$(printf '%s' "$f" | cut -d/ -f1-2)"
+                if [[ -f "${sub}/go.mod" ]]; then
+                    touched_submods="${touched_submods}${sub}"$'\n'
+                fi
+                ;;
+            examples/*)
+                examples_touched=true
+                ;;
+            *)
+                root_touched=true
+                ;;
+        esac
+    done <<< "$(printf '%s\n%s\n' "$staged_go" "$staged_gomod" | sort -u)"
+
+    if $root_touched; then
+        check_module "." "off" || PASS=false
+        if $PASS; then
+            for mod in driver/*/go.mod observability/*/go.mod; do
+                [[ -f "$mod" ]] || continue
+                dir="$(dirname "$mod")"
+                check_module "$dir" "" || { PASS=false; break; }
+            done
+        fi
+        examples_touched=true
+    else
+        while IFS= read -r dir; do
+            [[ -z "$dir" ]] && continue
+            check_module "$dir" "" || { PASS=false; break; }
+        done <<< "$(printf '%s' "$touched_submods" | sort -u)"
+    fi
+
+    if $PASS && $examples_touched && [[ -f "examples/go.mod" ]]; then
+        echo "Building examples..."
+        (cd examples && go build ./...) || PASS=false
+    fi
+fi
+
+# 5. Shell 脚本与 GitHub Actions Workflow 自检
+if $PASS; then
+    while IFS= read -r f; do
+        [[ -z "$f" || ! -f "$f" ]] && continue
+        case "$f" in
+            .githooks/*|.github/scripts/*.sh)
+                bash -n "$f" || { PASS=false; break; }
+                ;;
+        esac
+    done <<< "$staged_all"
+
+    if $PASS && printf '%s\n' "$staged_all" | grep -q '^\.github/scripts/release'; then
+        echo "Running release_test.sh..."
+        bash .github/scripts/release_test.sh >/dev/null || PASS=false
+    fi
+
+    if $PASS && printf '%s\n' "$staged_all" | grep -q '^\.github/workflows/'; then
+        if command -v actionlint >/dev/null 2>&1; then
+            echo "Running actionlint..."
+            actionlint || PASS=false
+        fi
+    fi
+fi
+
+if ! $PASS; then
+    printf "\033[31mpre-commit failed\033[0m\n" >&2
+    exit 1
+fi
+
+printf "\033[32mpre-commit passed\033[0m\n"
+exit 0

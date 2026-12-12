@@ -192,7 +192,13 @@ GOWORK=off go test -count=1 -race ./...
 
 ## Contributing
 
-欢迎提交 Issue 和 Pull Request！提交代码前请确保：
+欢迎提交 Issue 和 Pull Request！本地开发建议先启用仓库内置 Git Hooks（自动执行格式检查、`go.mod` 约束、`go vet`/`shadow`/`golangci-lint` 与 Conventional Commits 校验）：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+提交代码前请确保：
 
 1. 根模块保持零第三方依赖（`go.mod` 无 `require`）；
 2. 新增或修改驱动行为通过 `fstest` 契约测试与 `go test -race ./...`；

@@ -1,6 +1,41 @@
-.idea
-.vscode
-.DS_Store
-tmp
+# Go workspace (multi-module local development)
 go.work
 go.work.sum
+
+# Go build, test, coverage, and profiling artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.coverprofile
+coverage.*
+*.prof
+*.pprof
+trace.out
+
+# Local secrets and environment files (never commit cloud AK/SK)
+.env
+.env.*
+!.env.example
+
+# Local temporary, log, and download resume artifacts
+tmp/
+data/
+*.log
+*.fsdownload
+*.fsdownload.meta
+
+# IDE and editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
