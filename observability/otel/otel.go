@@ -132,6 +132,8 @@ var (
 	_ fs.MetadataUpdaterProvider   = (*wrappedFS)(nil)
 	_ fs.BatchDeleterProvider      = (*wrappedFS)(nil)
 	_ fs.NativeFileFSProvider      = (*wrappedFS)(nil)
+	_ fs.PostPolicySignerProvider  = (*wrappedFS)(nil)
+	_ fs.TaggerProvider            = (*wrappedFS)(nil)
 )
 
 func (w *wrappedFS) startSpan(ctx context.Context, op, p string) (context.Context, trace.Span, time.Time) {
@@ -484,6 +486,22 @@ func (w *wrappedFS) AsNativeFileFS() (fs.NativeFileFS, bool) {
 	return &wrappedNativeFileFS{w: w, inner: n}, true
 }
 
+func (w *wrappedFS) AsPostPolicySigner() (fs.PostPolicySigner, bool) {
+	p, ok := fs.AsPostPolicySigner(w.inner)
+	if !ok {
+		return nil, false
+	}
+	return &wrappedPostPolicySigner{w: w, inner: p}, true
+}
+
+func (w *wrappedFS) AsTagger() (fs.Tagger, bool) {
+	t, ok := fs.AsTagger(w.inner)
+	if !ok {
+		return nil, false
+	}
+	return &wrappedTagger{w: w, inner: t}, true
+}
+
 // --- 可选能力埋点包装器 ---
 
 type wrappedMultipartUploader struct {
@@ -614,4 +632,42 @@ func (n *wrappedNativeFileFS) OpenFile(ctx context.Context, p string, flag int, 
 	f, err := n.inner.OpenFile(spanCtx, p, flag, perm)
 	n.w.endSpan(spanCtx, span, "open_file", start, err, "", 0)
 	return f, err
+}
+
+type wrappedPostPolicySigner struct {
+	w     *wrappedFS
+	inner fs.PostPolicySigner
+}
+
+func (p *wrappedPostPolicySigner) SignPostPolicy(ctx context.Context, objPath string, opts ...fs.PostPolicyOption) (*fs.PostPolicy, error) {
+	spanCtx, span, start := p.w.startSpan(ctx, "sign_post_policy", objPath)
+	policy, err := p.inner.SignPostPolicy(spanCtx, objPath, opts...)
+	p.w.endSpan(spanCtx, span, "sign_post_policy", start, err, "", 0)
+	return policy, err
+}
+
+type wrappedTagger struct {
+	w     *wrappedFS
+	inner fs.Tagger
+}
+
+func (t *wrappedTagger) GetTags(ctx context.Context, p string) (fs.Tags, error) {
+	spanCtx, span, start := t.w.startSpan(ctx, "get_tags", p)
+	tags, err := t.inner.GetTags(spanCtx, p)
+	t.w.endSpan(spanCtx, span, "get_tags", start, err, "", 0)
+	return tags, err
+}
+
+func (t *wrappedTagger) SetTags(ctx context.Context, p string, tags fs.Tags) error {
+	spanCtx, span, start := t.w.startSpan(ctx, "set_tags", p)
+	err := t.inner.SetTags(spanCtx, p, tags)
+	t.w.endSpan(spanCtx, span, "set_tags", start, err, "", 0)
+	return err
+}
+
+func (t *wrappedTagger) DeleteTags(ctx context.Context, p string) error {
+	spanCtx, span, start := t.w.startSpan(ctx, "delete_tags", p)
+	err := t.inner.DeleteTags(spanCtx, p)
+	t.w.endSpan(spanCtx, span, "delete_tags", start, err, "", 0)
+	return err
 }

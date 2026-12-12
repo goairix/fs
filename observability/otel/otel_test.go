@@ -278,6 +278,12 @@ func TestWrapCapabilitiesAndClose(t *testing.T) {
 	if _, ok := fs.AsNativeFileFS(wMem); ok {
 		t.Fatal("otel.Wrap(memfs) must not expose NativeFileFS")
 	}
+	if _, ok := fs.AsPostPolicySigner(wMem); !ok {
+		t.Fatal("otel.Wrap(memfs) must expose PostPolicySigner")
+	}
+	if _, ok := fs.AsTagger(wMem); !ok {
+		t.Fatal("otel.Wrap(memfs) must expose Tagger")
+	}
 
 	// Close 转发给底层 FS
 	if err := wMem.Close(); err != nil {
@@ -301,6 +307,12 @@ func TestWrapCapabilitiesAndClose(t *testing.T) {
 	}
 	if _, ok := fs.AsNativeFileFS(wLocal); !ok {
 		t.Fatal("otel.Wrap(localNoURL) must expose NativeFileFS")
+	}
+	if _, ok := fs.AsPostPolicySigner(wLocal); ok {
+		t.Fatal("otel.Wrap(localNoURL) must not expose PostPolicySigner")
+	}
+	if _, ok := fs.AsTagger(wLocal); ok {
+		t.Fatal("otel.Wrap(localNoURL) must not expose Tagger")
 	}
 }
 
