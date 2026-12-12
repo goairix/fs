@@ -198,8 +198,17 @@ func TestWrapDoesNotWrapReadSeeker(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 3. *bytes.Reader 同时指定显式较小的 WithContentLength 时按显式长度记账
+	br2 := bytes.NewReader([]byte("0123456789"))
+	if err := wrapped.Put(ctx, "explicit-len.bin", br2, fs.WithContentLength(5)); err != nil {
+		t.Fatal(err)
+	}
+	if spy.gotReader != br2 {
+		t.Fatal("otel.Wrap wrapped *bytes.Reader when WithContentLength was set")
+	}
+
 	rm := collectMetrics(t, reader)
-	wantWrite := int64(len(payload) + len(pipeData))
+	wantWrite := int64(len(payload) + len(pipeData) + 5)
 	if got := sumBytesMetric(rm, "write"); got != wantWrite {
 		t.Fatalf("write bytes = %d, want %d", got, wantWrite)
 	}

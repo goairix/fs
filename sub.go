@@ -58,6 +58,24 @@ func (s *subFS) checkOpen(op, p string) error {
 	return nil
 }
 
+// rewriteErr 剥离底层 *PathError 中暴露的内部 SubPath 前缀，防止多租户路径泄漏。
+func (s *subFS) rewriteErr(err error) error {
+	if err == nil || s.scope.SubPath() == "" {
+		return err
+	}
+	var pe *PathError
+	if errors.As(err, &pe) && pe.Path != "" {
+		if logical, ok := s.scope.FromBackend(pe.Path); ok {
+			return &PathError{
+				Op:   pe.Op,
+				Path: logical,
+				Err:  pe.Err,
+			}
+		}
+	}
+	return err
+}
+
 func (s *subFS) Close() error {
 	s.mu.Lock()
 	s.closed = true
@@ -88,7 +106,7 @@ func (s *subFS) Put(ctx context.Context, p string, r io.Reader, opts ...PutOptio
 	if err != nil {
 		return err
 	}
-	return s.parent.Put(ctx, key, r, opts...)
+	return s.rewriteErr(s.parent.Put(ctx, key, r, opts...))
 }
 
 func (s *subFS) Get(ctx context.Context, p string, opts ...GetOption) (io.ReadCloser, error) {
@@ -105,7 +123,8 @@ func (s *subFS) Get(ctx context.Context, p string, opts ...GetOption) (io.ReadCl
 	if logical, _ := s.scope.FromBackend(key); logical == "" {
 		return nil, WrapPathError("get", p, ErrIsDir)
 	}
-	return s.parent.Get(ctx, key, opts...)
+	rc, err := s.parent.Get(ctx, key, opts...)
+	return rc, s.rewriteErr(err)
 }
 
 func (s *subFS) Stat(ctx context.Context, p string) (*ObjectInfo, error) {
@@ -121,7 +140,7 @@ func (s *subFS) Stat(ctx context.Context, p string) (*ObjectInfo, error) {
 	}
 	if logical, _ := s.scope.FromBackend(key); logical == "" {
 		if _, eerr := s.parent.Exists(ctx, s.scope.SubPath()); eerr != nil {
-			return nil, eerr
+			return nil, s.rewriteErr(eerr)
 		}
 		return &ObjectInfo{
 			Path:  "",
@@ -132,7 +151,7 @@ func (s *subFS) Stat(ctx context.Context, p string) (*ObjectInfo, error) {
 	}
 	info, err := s.parent.Stat(ctx, key)
 	if err != nil {
-		return nil, err
+		return nil, s.rewriteErr(err)
 	}
 	if info == nil {
 		return nil, WrapPathError("stat", p, ErrNotFound)
@@ -174,7 +193,7 @@ func (s *subFS) Delete(ctx context.Context, p string) error {
 	if logical, _ := s.scope.FromBackend(key); logical == "" {
 		return WrapPathError("delete", p, ErrIsDir)
 	}
-	return s.parent.Delete(ctx, key)
+	return s.rewriteErr(s.parent.Delete(ctx, key))
 }
 
 func (s *subFS) Copy(ctx context.Context, src, dst string) error {
@@ -192,7 +211,7 @@ func (s *subFS) Copy(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return err
 	}
-	return s.parent.Copy(ctx, srcKey, dstKey)
+	return s.rewriteErr(s.parent.Copy(ctx, srcKey, dstKey))
 }
 
 func (s *subFS) Move(ctx context.Context, src, dst string) error {
@@ -210,7 +229,7 @@ func (s *subFS) Move(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return err
 	}
-	return s.parent.Move(ctx, srcKey, dstKey)
+	return s.rewriteErr(s.parent.Move(ctx, srcKey, dstKey))
 }
 
 func (s *subFS) List(ctx context.Context, dir string, opts ...ListOption) (*ListResult, error) {
@@ -226,7 +245,7 @@ func (s *subFS) List(ctx context.Context, dir string, opts ...ListOption) (*List
 	}
 	res, err := s.parent.List(ctx, backendDir, opts...)
 	if err != nil {
-		return nil, err
+		return nil, s.rewriteErr(err)
 	}
 	if res == nil {
 		return &ListResult{}, nil
@@ -261,9 +280,9 @@ func (s *subFS) Mkdir(ctx context.Context, dir string) error {
 		return WrapPathError("mkdir", dir, err)
 	}
 	if key == "" {
-		return s.parent.Mkdir(ctx, "")
+		return s.rewriteErr(s.parent.Mkdir(ctx, ""))
 	}
-	return s.parent.Mkdir(ctx, key)
+	return s.rewriteErr(s.parent.Mkdir(ctx, key))
 }
 
 func (s *subFS) DeleteDir(ctx context.Context, dir string, opts ...DirOption) error {
@@ -277,7 +296,7 @@ func (s *subFS) DeleteDir(ctx context.Context, dir string, opts ...DirOption) er
 	if err != nil {
 		return err
 	}
-	return s.parent.DeleteDir(ctx, key, opts...)
+	return s.rewriteErr(s.parent.DeleteDir(ctx, key, opts...))
 }
 
 func (s *subFS) CopyDir(ctx context.Context, src, dst string, opts ...DirOption) error {
@@ -295,7 +314,7 @@ func (s *subFS) CopyDir(ctx context.Context, src, dst string, opts ...DirOption)
 	if err != nil {
 		return err
 	}
-	return s.parent.CopyDir(ctx, srcKey, dstKey, opts...)
+	return s.rewriteErr(s.parent.CopyDir(ctx, srcKey, dstKey, opts...))
 }
 
 func (s *subFS) MoveDir(ctx context.Context, src, dst string, opts ...DirOption) error {
@@ -313,7 +332,7 @@ func (s *subFS) MoveDir(ctx context.Context, src, dst string, opts ...DirOption)
 	if err != nil {
 		return err
 	}
-	return s.parent.MoveDir(ctx, srcKey, dstKey, opts...)
+	return s.rewriteErr(s.parent.MoveDir(ctx, srcKey, dstKey, opts...))
 }
 
 // --- 可选能力委托 ---
@@ -384,7 +403,8 @@ func (u *subMultipartUploader) InitMultipart(ctx context.Context, p string, opts
 	if err != nil {
 		return "", err
 	}
-	return u.inner.InitMultipart(ctx, key, opts...)
+	id, err := u.inner.InitMultipart(ctx, key, opts...)
+	return id, u.sub.rewriteErr(err)
 }
 
 func (u *subMultipartUploader) UploadPart(ctx context.Context, p, uploadID string, partNumber int, r io.Reader, size int64) (MultipartPart, error) {
@@ -398,7 +418,8 @@ func (u *subMultipartUploader) UploadPart(ctx context.Context, p, uploadID strin
 	if err != nil {
 		return MultipartPart{}, err
 	}
-	return u.inner.UploadPart(ctx, key, uploadID, partNumber, r, size)
+	part, err := u.inner.UploadPart(ctx, key, uploadID, partNumber, r, size)
+	return part, u.sub.rewriteErr(err)
 }
 
 func (u *subMultipartUploader) CompleteMultipart(ctx context.Context, p, uploadID string, parts []MultipartPart) error {
@@ -412,7 +433,7 @@ func (u *subMultipartUploader) CompleteMultipart(ctx context.Context, p, uploadI
 	if err != nil {
 		return err
 	}
-	return u.inner.CompleteMultipart(ctx, key, uploadID, parts)
+	return u.sub.rewriteErr(u.inner.CompleteMultipart(ctx, key, uploadID, parts))
 }
 
 func (u *subMultipartUploader) AbortMultipart(ctx context.Context, p, uploadID string) error {
@@ -426,7 +447,7 @@ func (u *subMultipartUploader) AbortMultipart(ctx context.Context, p, uploadID s
 	if err != nil {
 		return err
 	}
-	return u.inner.AbortMultipart(ctx, key, uploadID)
+	return u.sub.rewriteErr(u.inner.AbortMultipart(ctx, key, uploadID))
 }
 
 func (u *subMultipartUploader) ListMultiparts(ctx context.Context, opts ...MultipartListOption) ([]MultipartUpload, error) {
@@ -465,7 +486,7 @@ func (u *subMultipartUploader) ListMultiparts(ctx context.Context, opts ...Multi
 	}
 	raw, err := u.inner.ListMultiparts(ctx, parentOpts...)
 	if err != nil {
-		return nil, err
+		return nil, u.sub.rewriteErr(err)
 	}
 	out := make([]MultipartUpload, 0, len(raw))
 	for _, item := range raw {
@@ -490,7 +511,8 @@ func (u *subMultipartUploader) ListParts(ctx context.Context, p, uploadID string
 	if err != nil {
 		return nil, err
 	}
-	return u.inner.ListParts(ctx, key, uploadID)
+	parts, err := u.inner.ListParts(ctx, key, uploadID)
+	return parts, u.sub.rewriteErr(err)
 }
 
 type subURLResolver struct {
@@ -509,7 +531,8 @@ func (r *subURLResolver) URL(ctx context.Context, p string, opts ...URLOption) (
 	if err != nil {
 		return "", WrapPathError("url", p, err)
 	}
-	return r.inner.URL(ctx, key, opts...)
+	u, err := r.inner.URL(ctx, key, opts...)
+	return u, r.sub.rewriteErr(err)
 }
 
 func (r *subURLResolver) ParsePath(rawURL string) (string, error) {
@@ -543,7 +566,8 @@ func (g *subURLSigner) SignGetURL(ctx context.Context, p string, opts ...URLOpti
 	if err != nil {
 		return "", WrapPathError("sign_get_url", p, err)
 	}
-	return g.inner.SignGetURL(ctx, key, opts...)
+	u, err := g.inner.SignGetURL(ctx, key, opts...)
+	return u, g.sub.rewriteErr(err)
 }
 
 func (g *subURLSigner) SignPutURL(ctx context.Context, p string, opts ...URLOption) (string, error) {
@@ -557,7 +581,8 @@ func (g *subURLSigner) SignPutURL(ctx context.Context, p string, opts ...URLOpti
 	if err != nil {
 		return "", WrapPathError("sign_put_url", p, err)
 	}
-	return g.inner.SignPutURL(ctx, key, opts...)
+	u, err := g.inner.SignPutURL(ctx, key, opts...)
+	return u, g.sub.rewriteErr(err)
 }
 
 type subMetadataUpdater struct {
@@ -576,7 +601,8 @@ func (m *subMetadataUpdater) GetMetadata(ctx context.Context, p string) (Metadat
 	if err != nil {
 		return nil, WrapPathError("get_metadata", p, err)
 	}
-	return m.inner.GetMetadata(ctx, key)
+	meta, err := m.inner.GetMetadata(ctx, key)
+	return meta, m.sub.rewriteErr(err)
 }
 
 func (m *subMetadataUpdater) SetMetadata(ctx context.Context, p string, metadata Metadata, opts ...MetadataOption) error {
@@ -590,7 +616,7 @@ func (m *subMetadataUpdater) SetMetadata(ctx context.Context, p string, metadata
 	if err != nil {
 		return WrapPathError("set_metadata", p, err)
 	}
-	return m.inner.SetMetadata(ctx, key, metadata, opts...)
+	return m.sub.rewriteErr(m.inner.SetMetadata(ctx, key, metadata, opts...))
 }
 
 type subBatchDeleter struct {
@@ -613,7 +639,7 @@ func (b *subBatchDeleter) DeleteBatch(ctx context.Context, paths []string) error
 		}
 		mapped = append(mapped, key)
 	}
-	return b.inner.DeleteBatch(ctx, mapped)
+	return b.sub.rewriteErr(b.inner.DeleteBatch(ctx, mapped))
 }
 
 type subNativeFileFS struct {
@@ -632,5 +658,6 @@ func (n *subNativeFileFS) OpenFile(ctx context.Context, p string, flag int, perm
 	if err != nil {
 		return nil, err
 	}
-	return n.inner.OpenFile(ctx, key, flag, perm)
+	f, err := n.inner.OpenFile(ctx, key, flag, perm)
+	return f, n.sub.rewriteErr(err)
 }

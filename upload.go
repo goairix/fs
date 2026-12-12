@@ -126,12 +126,19 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 
 	uploader, ok := AsMultipartUploader(fsys)
 	if !ok {
-		combined := io.MultiReader(bytes.NewReader(firstBytes), bytes.NewReader(peek[:]), r)
+		rest := r
+		var extraCount int64
+		if tracker != nil && o.ContentLength < 0 {
+			rest = &byteCounterReader{r: r, n: &extraCount}
+		}
+		combined := io.MultiReader(bytes.NewReader(firstBytes), bytes.NewReader(peek[:]), rest)
 		if err := fsys.Put(ctx, p, combined, putOptsFrom(o.ContentLength)...); err != nil {
 			return err
 		}
 		if o.ContentLength >= 0 {
 			tracker.add(o.ContentLength)
+		} else {
+			tracker.add(int64(len(firstBytes)) + int64(pn) + extraCount)
 		}
 		tracker.finish()
 		return nil

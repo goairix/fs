@@ -273,4 +273,26 @@ func TestUploadProgressPartGranularity(t *testing.T) {
 			t.Fatal("failed upload must not emit final (total, total) progress callback")
 		}
 	})
+
+	// 4. 非 MultipartUploader 驱动 + 未知长度大流应上报实际写入字节数（而非 0）
+	t.Run("non_multipart_unknown_len", func(t *testing.T) {
+		type minimalFS struct{ fs.FS }
+		base := memfs.New()
+		defer func() { _ = base.Close() }()
+		totalBytes := int64(fs.MinPartSize + 2048)
+		data := bytes.Repeat([]byte("n"), int(totalBytes))
+		var last [2]int64
+		err := fs.Upload(ctx, minimalFS{FS: base}, "fallback.bin", nonSeekReader{r: bytes.NewReader(data)},
+			fs.WithPartSize(fs.MinPartSize),
+			fs.WithProgress(func(transferred, total int64) {
+				last = [2]int64{transferred, total}
+			}),
+		)
+		if err != nil {
+			t.Fatalf("Upload fallback failed: %v", err)
+		}
+		if last[0] != totalBytes || last[1] != totalBytes {
+			t.Fatalf("fallback final progress = %v, want [%d %d]", last, totalBytes, totalBytes)
+		}
+	})
 }

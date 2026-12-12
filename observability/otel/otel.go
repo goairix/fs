@@ -303,11 +303,11 @@ func (w *wrappedFS) Put(ctx context.Context, p string, r io.Reader, opts ...fs.P
 	if r == nil {
 		knownSize = 0
 	} else if rs, ok := r.(io.ReadSeeker); ok {
-		// 不包装 io.ReadSeeker，保持驱动类型判断与 SDK 自动重试
-		if n, serr := remainingSeekLen(rs); serr == nil {
-			knownSize = n
-		} else if o := fs.ApplyPutOptions(opts...); o.ContentLength >= 0 {
+		// 不包装 io.ReadSeeker，保持驱动类型判断与 SDK 自动重试；优先尊重显式 ContentLength 避免多余 Seek
+		if o := fs.ApplyPutOptions(opts...); o.ContentLength >= 0 {
 			knownSize = o.ContentLength
+		} else if n, serr := remainingSeekLen(rs); serr == nil {
+			knownSize = n
 		}
 	} else {
 		cr = &countingReader{r: r}
@@ -331,6 +331,10 @@ func (w *wrappedFS) Get(ctx context.Context, p string, opts ...fs.GetOption) (io
 	if err != nil {
 		w.endSpan(spanCtx, span, "get", start, err, "", 0)
 		return nil, err
+	}
+	if rc == nil {
+		w.endSpan(spanCtx, span, "get", start, nil, "", 0)
+		return nil, nil
 	}
 	return &trackedReadCloser{
 		rc:    rc,

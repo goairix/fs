@@ -216,6 +216,10 @@ func downloadToFileAtomic(ctx context.Context, fsys FS, cleanPath, localPath str
 		cleanup()
 		return nil, err
 	}
+	if err = tmp.Chmod(0644); err != nil {
+		cleanup()
+		return nil, err
+	}
 	if err = tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return nil, err

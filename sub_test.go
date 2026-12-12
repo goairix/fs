@@ -266,3 +266,27 @@ func TestSubCloseDoesNotCloseParent(t *testing.T) {
 		t.Fatalf("base.Put after mid Close failed: %v", perr)
 	}
 }
+
+func TestSubErrorDoesNotLeakSubPath(t *testing.T) {
+	ctx := context.Background()
+	base := memfs.New()
+	defer func() { _ = base.Close() }()
+
+	sub, err := fs.Sub(base, "secret-tenant-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	_, err = sub.Stat(ctx, "missing.txt")
+	if !errors.Is(err, fs.ErrNotFound) {
+		t.Fatalf("Stat missing err = %v, want ErrNotFound", err)
+	}
+	if strings.Contains(err.Error(), "secret-tenant-42") {
+		t.Fatalf("error leaked internal SubPath: %v", err)
+	}
+	var pe *fs.PathError
+	if !errors.As(err, &pe) || pe.Path != "missing.txt" {
+		t.Fatalf("PathError.Path = %q, want missing.txt (err=%v)", pe.Path, err)
+	}
+}

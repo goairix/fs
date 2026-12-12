@@ -1,6 +1,9 @@
 package fs
 
-import "sync"
+import (
+	"io"
+	"sync"
+)
 
 const defaultProgressStep = 64 << 10 // 64 KiB 字节级回调节流步长
 
@@ -62,4 +65,15 @@ func (p *progressTracker) finish() {
 		p.reportedOnce = true
 		p.fn(p.transferred, finalTotal)
 	}
+}
+
+type byteCounterReader struct {
+	r io.Reader
+	n *int64
+}
+
+func (b *byteCounterReader) Read(p []byte) (int, error) {
+	rn, err := b.r.Read(p)
+	*b.n += int64(rn)
+	return rn, err
 }
