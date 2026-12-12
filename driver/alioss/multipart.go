@@ -49,6 +49,9 @@ func (d *Driver) InitMultipart(ctx context.Context, p string, opts ...fs.Multipa
 	if len(meta) > 0 {
 		req.Metadata = meta
 	}
+	if o.StorageClass != "" {
+		req.StorageClass = toAliOSSStorageClass(o.StorageClass)
+	}
 
 	out, err := d.client.InitiateMultipartUpload(ctx, req)
 	if err != nil {

@@ -76,6 +76,8 @@ var (
 	_ fs.URLSigner         = (*Driver)(nil)
 	_ fs.MetadataUpdater   = (*Driver)(nil)
 	_ fs.BatchDeleter      = (*Driver)(nil)
+	_ fs.PostPolicySigner  = (*Driver)(nil)
+	_ fs.Tagger            = (*Driver)(nil)
 )
 
 // New 创建 S3 驱动实例。
@@ -249,6 +251,9 @@ func (d *Driver) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutO
 		if meta != nil {
 			upOpts = append(upOpts, fs.WithMetadata(meta))
 		}
+		if o.StorageClass != "" {
+			upOpts = append(upOpts, fs.WithStorageClass(o.StorageClass))
+		}
 		return fs.Upload(ctx, d, p, body, upOpts...)
 	}
 
@@ -279,6 +284,9 @@ func (d *Driver) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutO
 	}
 	if len(meta) > 0 {
 		input.Metadata = meta
+	}
+	if o.StorageClass != "" {
+		input.StorageClass = toS3StorageClass(o.StorageClass)
 	}
 
 	_, err = d.client.PutObject(ctx, input, apiOpts...)
@@ -420,15 +428,16 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 	})
 	if err == nil && head != nil {
 		return &fs.ObjectInfo{
-			Path:        logical,
-			Name:        path.Base(logical),
-			Size:        aws.ToInt64(head.ContentLength),
-			ModTime:     aws.ToTime(head.LastModified).UTC().Truncate(time.Second),
-			IsDir:       false,
-			ContentType: aws.ToString(head.ContentType),
-			ETag:        strings.Trim(aws.ToString(head.ETag), `"`),
-			Mode:        0644,
-			Metadata:    normalizeReturnedMeta(head.Metadata),
+			Path:         logical,
+			Name:         path.Base(logical),
+			Size:         aws.ToInt64(head.ContentLength),
+			ModTime:      aws.ToTime(head.LastModified).UTC().Truncate(time.Second),
+			IsDir:        false,
+			ContentType:  aws.ToString(head.ContentType),
+			ETag:         strings.Trim(aws.ToString(head.ETag), `"`),
+			Mode:         0644,
+			Metadata:     normalizeReturnedMeta(head.Metadata),
+			StorageClass: fromS3StorageClass(head.StorageClass),
 		}, nil
 	}
 	if isHTTPStatus(err, http.StatusNotFound) {

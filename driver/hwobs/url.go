@@ -2,17 +2,24 @@ package hwobs
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1" //nolint:gosec // OBS PostObject 表单策略签名协议要求 HMAC-SHA1
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/goairix/fs/v2"
 	"github.com/huaweicloud/huaweicloud-sdk-go-obs/obs"
 )
 
 var (
-	_ fs.URLResolver = (*Driver)(nil)
-	_ fs.URLSigner   = (*Driver)(nil)
+	_ fs.URLResolver      = (*Driver)(nil)
+	_ fs.URLSigner        = (*Driver)(nil)
+	_ fs.PostPolicySigner = (*Driver)(nil)
 )
 
 func (d *Driver) endpointURL() string {
@@ -190,4 +197,104 @@ func (d *Driver) ParsePath(rawURL string) (string, error) {
 		return "", fmt.Errorf("hwobs: url %q outside SubPath scope: %w", rawURL, fs.ErrInvalidArgument)
 	}
 	return logical, nil
+}
+
+func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPolicyOption) (*fs.PostPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.checkOpen("sign_post_policy", p); err != nil {
+		return nil, err
+	}
+	o := fs.ApplyPostPolicyOptions(opts...)
+	meta, err := fs.ValidatePostPolicyOptions(o)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	key, err := d.scope.ToBackend(p)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	logical, _ := d.scope.FromBackend(key)
+	if logical == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fs.ErrInvalidPath)
+	}
+	if d.config.AccessKeyID == "" || d.config.SecretAccessKey == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("hwobs: missing credentials for post policy: %w", fs.ErrPermission))
+	}
+
+	targetURL := d.endpointURL()
+	if o.CDNDomain != "" {
+		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
+		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("hwobs: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
+		}
+		targetURL = strings.TrimRight(o.CDNDomain, "/")
+	}
+
+	expiresAt := time.Now().UTC().Add(o.Expires)
+	conditions := []any{
+		map[string]string{"bucket": d.config.BucketName},
+		map[string]string{"key": key},
+	}
+	if d.config.SecurityToken != "" {
+		conditions = append(conditions, map[string]string{"x-obs-security-token": d.config.SecurityToken})
+	}
+	if o.HasContentLength {
+		conditions = append(conditions, []any{"content-length-range", o.ContentLengthMin, o.ContentLengthMax})
+	}
+	if o.ContentType != "" {
+		conditions = append(conditions, map[string]string{"Content-Type": o.ContentType})
+	} else if o.ContentTypePrefix != "" {
+		conditions = append(conditions, []any{"starts-with", "$Content-Type", o.ContentTypePrefix})
+	}
+
+	metaKeys := make([]string, 0, len(meta))
+	for k := range meta {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	for _, k := range metaKeys {
+		conditions = append(conditions, map[string]string{"x-obs-meta-" + k: meta[k]})
+	}
+
+	policyDoc := struct {
+		Expiration string `json:"expiration"`
+		Conditions []any  `json:"conditions"`
+	}{
+		Expiration: expiresAt.Format("2006-01-02T15:04:05.000Z"),
+		Conditions: conditions,
+	}
+	rawPolicy, err := json.Marshal(policyDoc)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	encodedPolicy := base64.StdEncoding.EncodeToString(rawPolicy)
+
+	mac := hmac.New(sha1.New, []byte(d.config.SecretAccessKey))
+	_, _ = mac.Write([]byte(encodedPolicy))
+	signature := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+
+	fields := map[string]string{
+		"AccessKeyId": d.config.AccessKeyID,
+		"key":         key,
+		"policy":      encodedPolicy,
+		"signature":   signature,
+	}
+	if d.config.SecurityToken != "" {
+		fields["x-obs-security-token"] = d.config.SecurityToken
+	}
+	if o.ContentType != "" {
+		fields["Content-Type"] = o.ContentType
+	}
+	for _, k := range metaKeys {
+		fields["x-obs-meta-"+k] = meta[k]
+	}
+
+	return &fs.PostPolicy{
+		URL:       targetURL,
+		Method:    "POST",
+		Fields:    fields,
+		ExpiresAt: expiresAt,
+	}, nil
 }

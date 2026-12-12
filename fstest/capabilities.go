@@ -1,8 +1,13 @@
 package fstest
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -10,7 +15,7 @@ import (
 	"github.com/goairix/fs/v2"
 )
 
-func runCapabilities(t *testing.T, fsys fs.FS) {
+func runCapabilities(t *testing.T, fsys fs.FS, cfg config) {
 	ctx := context.Background()
 	if err := fsys.Put(ctx, "cap/sample.txt", strings.NewReader("hello capability"),
 		fs.WithContentType("text/plain"),
@@ -185,7 +190,92 @@ func runCapabilities(t *testing.T, fsys fs.FS) {
 			if _, err = postSigner.SignPostPolicy(ctx, ""); !errors.Is(err, fs.ErrInvalidPath) {
 				t.Fatalf("SignPostPolicy(empty path) err = %v, want ErrInvalidPath", err)
 			}
+
+			if cfg.livePostPolicyUpload {
+				verifyLivePostUpload(t, ctx, fsys, policy, "cap/post-upload.txt", "hello post policy", "", "tester")
+				verifyLivePostUpload(t, ctx, fsys, prefixPolicy, "cap/post-img.png", "fake-png-bytes", "image/png", "")
+				// 超出 ContentLengthRange 上限（1024）必须被服务端拒绝
+				oversizeResp := doPostFormUpload(t, ctx, policy, strings.Repeat("X", 2048), "")
+				defer func() { _ = oversizeResp.Body.Close() }()
+				if oversizeResp.StatusCode < 400 {
+					t.Fatalf("oversize POST upload status = %d, want 4xx rejection", oversizeResp.StatusCode)
+				}
+			}
 		})
+	}
+}
+
+func doPostFormUpload(t *testing.T, ctx context.Context, policy *fs.PostPolicy, content, extraContentType string) *http.Response {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	// 按字典序先写全部表单字段，最后写 file 字段（对象存储协议要求）
+	keys := make([]string, 0, len(policy.Fields))
+	for k := range policy.Fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if err := mw.WriteField(k, policy.Fields[k]); err != nil {
+			t.Fatalf("WriteField %q: %v", k, err)
+		}
+	}
+	if extraContentType != "" {
+		if err := mw.WriteField("Content-Type", extraContentType); err != nil {
+			t.Fatalf("WriteField Content-Type: %v", err)
+		}
+	}
+	fw, err := mw.CreateFormFile("file", "upload.bin")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err = io.WriteString(fw, content); err != nil {
+		t.Fatalf("write form file: %v", err)
+	}
+	if err = mw.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, policy.Method, policy.URL, &body)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", policy.URL, err)
+	}
+	return resp
+}
+
+func verifyLivePostUpload(t *testing.T, ctx context.Context, fsys fs.FS, policy *fs.PostPolicy, objPath, content, extraCT, wantAuthor string) {
+	t.Helper()
+	resp := doPostFormUpload(t, ctx, policy, content, extraCT)
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		t.Fatalf("POST upload %s status=%d body=%s", objPath, resp.StatusCode, string(respBody))
+	}
+
+	rc, err := fsys.Get(ctx, objPath)
+	if err != nil {
+		t.Fatalf("Get after POST %s: %v", objPath, err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || string(got) != content {
+		t.Fatalf("POST uploaded content = (%q, %v), want %q", string(got), err, content)
+	}
+	if wantAuthor != "" {
+		info, serr := fsys.Stat(ctx, objPath)
+		if serr != nil {
+			t.Fatalf("Stat after POST %s: %v", objPath, serr)
+		}
+		if info.Metadata["author"] != wantAuthor {
+			t.Fatalf("POST uploaded metadata = %+v, want author=%q", info.Metadata, wantAuthor)
+		}
 	}
 }
 

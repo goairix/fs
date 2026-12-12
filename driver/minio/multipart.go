@@ -39,6 +39,7 @@ func (d *Driver) InitMultipart(ctx context.Context, p string, opts ...fs.Multipa
 		ContentDisposition: o.ContentDisposition,
 		CacheControl:       o.CacheControl,
 		UserMetadata:       meta,
+		StorageClass:       toMinIOStorageClass(o.StorageClass),
 	}
 	uploadID, err := d.core.NewMultipartUpload(ctx, d.config.BucketName, key, putOpts)
 	if err != nil {

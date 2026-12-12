@@ -15,6 +15,7 @@ type config struct {
 	minPartSize          int64
 	subPathFn            func(t *testing.T, subPath string) fs.FS
 	exactMultipartPrefix bool
+	livePostPolicyUpload bool
 }
 
 // WithMinPartSize 设置分片测试使用的最小分片字节数（默认 5 MiB；mock/本地测试可调小）。
@@ -38,6 +39,13 @@ func WithSubPathCheck(fn func(t *testing.T, subPath string) fs.FS) Option {
 func WithExactMultipartPrefix() Option {
 	return func(c *config) {
 		c.exactMultipartPrefix = true
+	}
+}
+
+// WithLivePostPolicyUpload 启用真实 multipart/form-data HTTP POST 直传校验（仅适用于真实云/MinIO 集成测试）。
+func WithLivePostPolicyUpload() Option {
+	return func(c *config) {
+		c.livePostPolicyUpload = true
 	}
 }
 
@@ -72,7 +80,7 @@ func Run(t *testing.T, newFS func(t *testing.T) fs.FS, opts ...Option) {
 		runMultipart(t, newFS(t), cfg)
 	})
 	t.Run("Capabilities", func(t *testing.T) {
-		runCapabilities(t, newFS(t))
+		runCapabilities(t, newFS(t), cfg)
 	})
 	if cfg.subPathFn != nil {
 		t.Run("SubPathIsolation", func(t *testing.T) {

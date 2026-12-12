@@ -68,6 +68,7 @@ func TestMinIOIntegration(t *testing.T) {
 		func(t *testing.T) fs.FS { return newScoped(t, "") },
 		fstest.WithMinPartSize(fs.MinPartSize),
 		fstest.WithExactMultipartPrefix(),
+		fstest.WithLivePostPolicyUpload(),
 		fstest.WithSubPathCheck(func(t *testing.T, subPath string) fs.FS {
 			return newScoped(t, subPath)
 		}),

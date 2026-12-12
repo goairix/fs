@@ -4,14 +4,18 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/goairix/fs/v2"
+	"github.com/minio/minio-go/v7"
 )
 
 var (
-	_ fs.URLResolver = (*Driver)(nil)
-	_ fs.URLSigner   = (*Driver)(nil)
+	_ fs.URLResolver      = (*Driver)(nil)
+	_ fs.URLSigner        = (*Driver)(nil)
+	_ fs.PostPolicySigner = (*Driver)(nil)
 )
 
 func (d *Driver) endpointURL() string {
@@ -151,4 +155,96 @@ func (d *Driver) ParsePath(rawURL string) (string, error) {
 		return "", fmt.Errorf("minio: url %q outside SubPath scope: %w", rawURL, fs.ErrInvalidArgument)
 	}
 	return logical, nil
+}
+
+func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPolicyOption) (*fs.PostPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.checkOpen("sign_post_policy", p); err != nil {
+		return nil, err
+	}
+	o := fs.ApplyPostPolicyOptions(opts...)
+	meta, err := fs.ValidatePostPolicyOptions(o)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	key, err := d.scope.ToBackend(p)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	logical, _ := d.scope.FromBackend(key)
+	if logical == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fs.ErrInvalidPath)
+	}
+
+	expiresAt := time.Now().UTC().Add(o.Expires)
+	policy := minio.NewPostPolicy()
+	if err = policy.SetBucket(d.config.BucketName); err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("%v: %w", err, fs.ErrInvalidArgument))
+	}
+	if err = policy.SetKey(key); err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("%v: %w", err, fs.ErrInvalidArgument))
+	}
+	if err = policy.SetExpires(expiresAt); err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("%v: %w", err, fs.ErrInvalidArgument))
+	}
+	if o.HasContentLength {
+		if err = policy.SetContentLengthRange(o.ContentLengthMin, o.ContentLengthMax); err != nil {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("%v: %w", err, fs.ErrInvalidArgument))
+		}
+	}
+	if o.ContentType != "" {
+		if err = policy.SetContentType(o.ContentType); err != nil {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("%v: %w", err, fs.ErrInvalidArgument))
+		}
+	} else if o.ContentTypePrefix != "" {
+		if err = policy.SetContentTypeStartsWith(o.ContentTypePrefix); err != nil {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("%v: %w", err, fs.ErrInvalidArgument))
+		}
+	}
+
+	metaKeys := make([]string, 0, len(meta))
+	for k := range meta {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	for _, k := range metaKeys {
+		if err = policy.SetUserMetadata(k, meta[k]); err != nil {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("%v: %w", err, fs.ErrInvalidArgument))
+		}
+	}
+
+	u, formData, err := d.client.PresignedPostPolicy(ctx, policy)
+	if err != nil {
+		return nil, mapError("sign_post_policy", p, err)
+	}
+	if u == nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("minio: empty presign post url"))
+	}
+
+	targetURL := u.String()
+	if o.CDNDomain != "" {
+		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
+		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("minio: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
+		}
+		targetURL = strings.TrimRight(o.CDNDomain, "/")
+	}
+
+	fields := make(map[string]string, len(formData))
+	for k, v := range formData {
+		fields[k] = v
+	}
+	// minio-go 的 SetContentTypeStartsWith 会把前缀塞进 formData["Content-Type"]，此处剥离以保持统一契约
+	if o.ContentTypePrefix != "" {
+		delete(fields, "Content-Type")
+	}
+
+	return &fs.PostPolicy{
+		URL:       targetURL,
+		Method:    "POST",
+		Fields:    fields,
+		ExpiresAt: expiresAt,
+	}, nil
 }

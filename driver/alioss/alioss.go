@@ -47,6 +47,7 @@ type Config struct {
 // Driver 实现 v2 文件系统与全部对象存储可选能力接口。
 type Driver struct {
 	client            *oss.Client
+	credsProvider     credentials.CredentialsProvider
 	config            Config
 	scope             fs.PathScope
 	maxSingleCopySize int64
@@ -62,6 +63,8 @@ var (
 	_ fs.URLSigner         = (*Driver)(nil)
 	_ fs.MetadataUpdater   = (*Driver)(nil)
 	_ fs.BatchDeleter      = (*Driver)(nil)
+	_ fs.PostPolicySigner  = (*Driver)(nil)
+	_ fs.Tagger            = (*Driver)(nil)
 )
 
 // New 创建阿里云 OSS 驱动实例。
@@ -88,15 +91,17 @@ func New(conf Config) (*Driver, error) {
 			cfg.WithDisableSSL(true)
 		}
 	}
+	var credsProvider credentials.CredentialsProvider
 	if conf.AccessKeyID != "" || conf.SecretAccessKey != "" {
 		if conf.SecurityToken != "" {
-			cfg.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(conf.AccessKeyID, conf.SecretAccessKey, conf.SecurityToken))
+			credsProvider = credentials.NewStaticCredentialsProvider(conf.AccessKeyID, conf.SecretAccessKey, conf.SecurityToken)
 		} else {
-			cfg.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(conf.AccessKeyID, conf.SecretAccessKey))
+			credsProvider = credentials.NewStaticCredentialsProvider(conf.AccessKeyID, conf.SecretAccessKey)
 		}
 	} else {
-		cfg.WithCredentialsProvider(credentials.NewEnvironmentVariableCredentialsProvider())
+		credsProvider = credentials.NewEnvironmentVariableCredentialsProvider()
 	}
+	cfg.WithCredentialsProvider(credsProvider)
 	if conf.Transport != nil {
 		cfg.WithHttpClient(&http.Client{
 			Transport: conf.Transport,
@@ -109,6 +114,7 @@ func New(conf Config) (*Driver, error) {
 	client := oss.NewClient(cfg)
 	return &Driver{
 		client:            client,
+		credsProvider:     credsProvider,
 		config:            conf,
 		scope:             scope,
 		maxSingleCopySize: defaultMaxSingleCopySize,
@@ -209,6 +215,9 @@ func (d *Driver) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutO
 		if meta != nil {
 			upOpts = append(upOpts, fs.WithMetadata(meta))
 		}
+		if o.StorageClass != "" {
+			upOpts = append(upOpts, fs.WithStorageClass(o.StorageClass))
+		}
 		return fs.Upload(ctx, d, p, body, upOpts...)
 	}
 
@@ -231,6 +240,9 @@ func (d *Driver) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutO
 	}
 	if len(meta) > 0 {
 		req.Metadata = meta
+	}
+	if o.StorageClass != "" {
+		req.StorageClass = toAliOSSStorageClass(o.StorageClass)
 	}
 
 	_, err = d.client.PutObject(ctx, req)
@@ -372,15 +384,16 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 	})
 	if err == nil && head != nil {
 		return &fs.ObjectInfo{
-			Path:        logical,
-			Name:        path.Base(logical),
-			Size:        head.ContentLength,
-			ModTime:     oss.ToTime(head.LastModified).UTC().Truncate(time.Second),
-			IsDir:       false,
-			ContentType: oss.ToString(head.ContentType),
-			ETag:        strings.Trim(oss.ToString(head.ETag), `"`),
-			Mode:        0644,
-			Metadata:    normalizeReturnedMeta(head.Metadata),
+			Path:         logical,
+			Name:         path.Base(logical),
+			Size:         head.ContentLength,
+			ModTime:      oss.ToTime(head.LastModified).UTC().Truncate(time.Second),
+			IsDir:        false,
+			ContentType:  oss.ToString(head.ContentType),
+			ETag:         strings.Trim(oss.ToString(head.ETag), `"`),
+			Mode:         0644,
+			Metadata:     normalizeReturnedMeta(head.Metadata),
+			StorageClass: fromAliOSSStorageClass(oss.ToString(head.StorageClass)),
 		}, nil
 	}
 	if isHTTPStatus(err, http.StatusNotFound) {

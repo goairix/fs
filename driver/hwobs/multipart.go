@@ -48,6 +48,9 @@ func (d *Driver) InitMultipart(ctx context.Context, p string, opts ...fs.Multipa
 	if len(meta) > 0 {
 		input.Metadata = meta
 	}
+	if o.StorageClass != "" {
+		input.StorageClass = toHWOBSStorageClass(o.StorageClass)
+	}
 
 	out, err := d.client.InitiateMultipartUpload(input)
 	if err != nil {

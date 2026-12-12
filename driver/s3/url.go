@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -12,8 +14,9 @@ import (
 )
 
 var (
-	_ fs.URLResolver = (*Driver)(nil)
-	_ fs.URLSigner   = (*Driver)(nil)
+	_ fs.URLResolver      = (*Driver)(nil)
+	_ fs.URLSigner        = (*Driver)(nil)
+	_ fs.PostPolicySigner = (*Driver)(nil)
 )
 
 func (d *Driver) endpointURL() string {
@@ -180,4 +183,87 @@ func (d *Driver) ParsePath(rawURL string) (string, error) {
 		return "", fmt.Errorf("s3: url %q outside SubPath scope: %w", rawURL, fs.ErrInvalidArgument)
 	}
 	return logical, nil
+}
+
+func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPolicyOption) (*fs.PostPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.checkOpen("sign_post_policy", p); err != nil {
+		return nil, err
+	}
+	o := fs.ApplyPostPolicyOptions(opts...)
+	meta, err := fs.ValidatePostPolicyOptions(o)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	key, err := d.scope.ToBackend(p)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	logical, _ := d.scope.FromBackend(key)
+	if logical == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fs.ErrInvalidPath)
+	}
+
+	var conditions []any
+	if o.HasContentLength {
+		conditions = append(conditions, []any{"content-length-range", o.ContentLengthMin, o.ContentLengthMax})
+	}
+	if o.ContentType != "" {
+		conditions = append(conditions, map[string]string{"Content-Type": o.ContentType})
+	} else if o.ContentTypePrefix != "" {
+		conditions = append(conditions, []any{"starts-with", "$Content-Type", o.ContentTypePrefix})
+	}
+
+	metaKeys := make([]string, 0, len(meta))
+	for k := range meta {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	for _, k := range metaKeys {
+		conditions = append(conditions, map[string]string{"x-amz-meta-" + k: meta[k]})
+	}
+
+	expiresAt := time.Now().UTC().Add(o.Expires)
+	res, err := d.presigner.PresignPostObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(d.config.BucketName),
+		Key:    aws.String(key),
+	}, func(po *s3.PresignPostOptions) {
+		po.Expires = o.Expires
+		po.Conditions = conditions
+	})
+	if err != nil {
+		return nil, mapError("sign_post_policy", p, err)
+	}
+	if res == nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("s3: empty presign post response"))
+	}
+
+	targetURL := res.URL
+	if o.CDNDomain != "" {
+		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
+		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("s3: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
+		}
+		targetURL = strings.TrimRight(o.CDNDomain, "/")
+	}
+
+	fields := make(map[string]string, len(res.Values)+len(meta)+1)
+	for k, v := range res.Values {
+		fields[k] = v
+	}
+	if o.ContentType != "" {
+		fields["Content-Type"] = o.ContentType
+	}
+	for _, k := range metaKeys {
+		fields["x-amz-meta-"+k] = meta[k]
+	}
+
+	return &fs.PostPolicy{
+		URL:       targetURL,
+		Method:    "POST",
+		Fields:    fields,
+		ExpiresAt: expiresAt,
+	}, nil
 }

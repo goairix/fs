@@ -61,6 +61,8 @@ var (
 	_ fs.URLSigner         = (*Driver)(nil)
 	_ fs.MetadataUpdater   = (*Driver)(nil)
 	_ fs.BatchDeleter      = (*Driver)(nil)
+	_ fs.PostPolicySigner  = (*Driver)(nil)
+	_ fs.Tagger            = (*Driver)(nil)
 )
 
 // New 创建腾讯云 COS 驱动实例。
@@ -289,6 +291,9 @@ func (d *Driver) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutO
 		if meta != nil {
 			upOpts = append(upOpts, fs.WithMetadata(meta))
 		}
+		if o.StorageClass != "" {
+			upOpts = append(upOpts, fs.WithStorageClass(o.StorageClass))
+		}
 		return fs.Upload(ctx, d, p, body, upOpts...)
 	}
 
@@ -306,6 +311,7 @@ func (d *Driver) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutO
 			ContentDisposition: o.ContentDisposition,
 			CacheControl:       o.CacheControl,
 			XCosMetaXXX:        buildCOSMetaHeader(meta),
+			XCosStorageClass:   toTXCOSStorageClass(o.StorageClass),
 			XOptionHeader:      extraHeader,
 		},
 	}
@@ -430,15 +436,16 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 	closeResponse(head)
 	if err == nil && head != nil && head.Response != nil {
 		return &fs.ObjectInfo{
-			Path:        logical,
-			Name:        path.Base(logical),
-			Size:        headContentLength(head),
-			ModTime:     parseTime(head.Header.Get("Last-Modified")),
-			IsDir:       false,
-			ContentType: head.Header.Get("Content-Type"),
-			ETag:        strings.Trim(head.Header.Get("ETag"), `"`),
-			Mode:        0644,
-			Metadata:    extractCOSMeta(head.Header),
+			Path:         logical,
+			Name:         path.Base(logical),
+			Size:         headContentLength(head),
+			ModTime:      parseTime(head.Header.Get("Last-Modified")),
+			IsDir:        false,
+			ContentType:  head.Header.Get("Content-Type"),
+			ETag:         strings.Trim(head.Header.Get("ETag"), `"`),
+			Mode:         0644,
+			Metadata:     extractCOSMeta(head.Header),
+			StorageClass: fromTXCOSStorageClass(head.Header.Get("x-cos-storage-class")),
 		}, nil
 	}
 	if isHTTPStatus(err, http.StatusNotFound) {

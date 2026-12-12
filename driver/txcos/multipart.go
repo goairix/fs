@@ -41,6 +41,7 @@ func (d *Driver) InitMultipart(ctx context.Context, p string, opts ...fs.Multipa
 		ContentDisposition: o.ContentDisposition,
 		CacheControl:       o.CacheControl,
 		XCosMetaXXX:        buildCOSMetaHeader(meta),
+		XCosStorageClass:   toTXCOSStorageClass(o.StorageClass),
 	}
 	res, resp, err := d.client.Object.InitiateMultipartUpload(ctx, key, &cos.InitiateMultipartUploadOptions{
 		ObjectPutHeaderOptions: hdrOpt,

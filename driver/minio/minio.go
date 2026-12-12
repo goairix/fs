@@ -65,6 +65,8 @@ var (
 	_ fs.URLSigner         = (*Driver)(nil)
 	_ fs.MetadataUpdater   = (*Driver)(nil)
 	_ fs.BatchDeleter      = (*Driver)(nil)
+	_ fs.PostPolicySigner  = (*Driver)(nil)
+	_ fs.Tagger            = (*Driver)(nil)
 )
 
 // New 创建 MinIO 驱动实例。
@@ -204,6 +206,7 @@ func (d *Driver) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutO
 		ContentDisposition: o.ContentDisposition,
 		CacheControl:       o.CacheControl,
 		UserMetadata:       meta,
+		StorageClass:       toMinIOStorageClass(o.StorageClass),
 	}
 	if size < 0 {
 		putOpts.PartSize = unknownSizePartSize
@@ -347,15 +350,16 @@ func (d *Driver) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 	info, err := d.client.StatObject(ctx, d.config.BucketName, key, minio.StatObjectOptions{})
 	if err == nil {
 		return &fs.ObjectInfo{
-			Path:        logical,
-			Name:        path.Base(logical),
-			Size:        info.Size,
-			ModTime:     info.LastModified.UTC().Truncate(time.Second),
-			IsDir:       false,
-			ContentType: info.ContentType,
-			ETag:        strings.Trim(info.ETag, `"`),
-			Mode:        0644,
-			Metadata:    normalizeReturnedMeta(info.UserMetadata),
+			Path:         logical,
+			Name:         path.Base(logical),
+			Size:         info.Size,
+			ModTime:      info.LastModified.UTC().Truncate(time.Second),
+			IsDir:        false,
+			ContentType:  info.ContentType,
+			ETag:         strings.Trim(info.ETag, `"`),
+			Mode:         0644,
+			Metadata:     normalizeReturnedMeta(info.UserMetadata),
+			StorageClass: fromMinIOStorageClass(info.StorageClass),
 		}, nil
 	}
 	if isStatusOrCode(err, http.StatusNotFound, "NoSuchKey", "NotFound") {

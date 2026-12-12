@@ -2,17 +2,25 @@ package alioss
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/goairix/fs/v2"
 )
 
 var (
-	_ fs.URLResolver = (*Driver)(nil)
-	_ fs.URLSigner   = (*Driver)(nil)
+	_ fs.URLResolver      = (*Driver)(nil)
+	_ fs.URLSigner        = (*Driver)(nil)
+	_ fs.PostPolicySigner = (*Driver)(nil)
 )
 
 func (d *Driver) endpointURL() string {
@@ -171,4 +179,127 @@ func (d *Driver) ParsePath(rawURL string) (string, error) {
 		return "", fmt.Errorf("alioss: url %q outside SubPath scope: %w", rawURL, fs.ErrInvalidArgument)
 	}
 	return logical, nil
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(data))
+	return mac.Sum(nil)
+}
+
+func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPolicyOption) (*fs.PostPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.checkOpen("sign_post_policy", p); err != nil {
+		return nil, err
+	}
+	o := fs.ApplyPostPolicyOptions(opts...)
+	meta, err := fs.ValidatePostPolicyOptions(o)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	key, err := d.scope.ToBackend(p)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	logical, _ := d.scope.FromBackend(key)
+	if logical == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fs.ErrInvalidPath)
+	}
+
+	creds, err := d.credsProvider.GetCredentials(ctx)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	if creds.AccessKeyID == "" || creds.AccessKeySecret == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("alioss: missing credentials for post policy: %w", fs.ErrPermission))
+	}
+
+	targetURL := d.endpointURL()
+	if o.CDNDomain != "" {
+		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
+		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("alioss: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
+		}
+		targetURL = strings.TrimRight(o.CDNDomain, "/")
+	}
+
+	now := time.Now().UTC()
+	expiresAt := now.Add(o.Expires)
+	dateStr := now.Format("20060102")
+	isoDate := now.Format("20060102T150405Z")
+	credential := fmt.Sprintf("%s/%s/%s/oss/aliyun_v4_request", creds.AccessKeyID, dateStr, d.config.Region)
+
+	conditions := []any{
+		map[string]string{"bucket": d.config.BucketName},
+		map[string]string{"key": key},
+		map[string]string{"x-oss-signature-version": "OSS4-HMAC-SHA256"},
+		map[string]string{"x-oss-credential": credential},
+		map[string]string{"x-oss-date": isoDate},
+	}
+	if creds.SecurityToken != "" {
+		conditions = append(conditions, map[string]string{"x-oss-security-token": creds.SecurityToken})
+	}
+	if o.HasContentLength {
+		conditions = append(conditions, []any{"content-length-range", o.ContentLengthMin, o.ContentLengthMax})
+	}
+	if o.ContentType != "" {
+		conditions = append(conditions, map[string]string{"Content-Type": o.ContentType})
+	} else if o.ContentTypePrefix != "" {
+		conditions = append(conditions, []any{"starts-with", "$Content-Type", o.ContentTypePrefix})
+	}
+
+	metaKeys := make([]string, 0, len(meta))
+	for k := range meta {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	for _, k := range metaKeys {
+		conditions = append(conditions, map[string]string{"x-oss-meta-" + k: meta[k]})
+	}
+
+	policyDoc := struct {
+		Expiration string `json:"expiration"`
+		Conditions []any  `json:"conditions"`
+	}{
+		Expiration: expiresAt.Format("2006-01-02T15:04:05.000Z"),
+		Conditions: conditions,
+	}
+	rawPolicy, err := json.Marshal(policyDoc)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	encodedPolicy := base64.StdEncoding.EncodeToString(rawPolicy)
+
+	kDate := hmacSHA256([]byte("aliyun_v4"+creds.AccessKeySecret), dateStr)
+	kRegion := hmacSHA256(kDate, d.config.Region)
+	kService := hmacSHA256(kRegion, "oss")
+	kSigning := hmacSHA256(kService, "aliyun_v4_request")
+	signature := hex.EncodeToString(hmacSHA256(kSigning, encodedPolicy))
+
+	fields := map[string]string{
+		"key":                     key,
+		"policy":                  encodedPolicy,
+		"x-oss-signature-version": "OSS4-HMAC-SHA256",
+		"x-oss-credential":        credential,
+		"x-oss-date":              isoDate,
+		"x-oss-signature":         signature,
+	}
+	if creds.SecurityToken != "" {
+		fields["x-oss-security-token"] = creds.SecurityToken
+	}
+	if o.ContentType != "" {
+		fields["Content-Type"] = o.ContentType
+	}
+	for _, k := range metaKeys {
+		fields["x-oss-meta-"+k] = meta[k]
+	}
+
+	return &fs.PostPolicy{
+		URL:       targetURL,
+		Method:    "POST",
+		Fields:    fields,
+		ExpiresAt: expiresAt,
+	}, nil
 }

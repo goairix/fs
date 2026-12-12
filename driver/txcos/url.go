@@ -2,18 +2,26 @@ package txcos
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1" //nolint:gosec // COS PostObject 表单策略签名协议要求 HMAC-SHA1/SHA1
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/goairix/fs/v2"
 	"github.com/tencentyun/cos-go-sdk-v5"
 )
 
 var (
-	_ fs.URLResolver = (*Driver)(nil)
-	_ fs.URLSigner   = (*Driver)(nil)
+	_ fs.URLResolver      = (*Driver)(nil)
+	_ fs.URLSigner        = (*Driver)(nil)
+	_ fs.PostPolicySigner = (*Driver)(nil)
 )
 
 func replaceOriginWithCDN(rawURL, cdnDomain string) (string, error) {
@@ -164,4 +172,129 @@ func (d *Driver) ParsePath(rawURL string) (string, error) {
 		return "", fmt.Errorf("txcos: url %q outside SubPath scope: %w", rawURL, fs.ErrInvalidArgument)
 	}
 	return logical, nil
+}
+
+func (d *Driver) bucketNameFromHost() string {
+	host := d.bucketURL.Hostname()
+	if idx := strings.Index(host, ".cos."); idx > 0 {
+		return host[:idx]
+	}
+	return ""
+}
+
+func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPolicyOption) (*fs.PostPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.checkOpen("sign_post_policy", p); err != nil {
+		return nil, err
+	}
+	o := fs.ApplyPostPolicyOptions(opts...)
+	meta, err := fs.ValidatePostPolicyOptions(o)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	key, err := d.scope.ToBackend(p)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	logical, _ := d.scope.FromBackend(key)
+	if logical == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fs.ErrInvalidPath)
+	}
+	if d.config.SecretID == "" || d.config.SecretKey == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("txcos: missing credentials for post policy: %w", fs.ErrPermission))
+	}
+
+	targetURL := strings.TrimRight(d.bucketURL.String(), "/")
+	if o.CDNDomain != "" {
+		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
+		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("txcos: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
+		}
+		targetURL = strings.TrimRight(o.CDNDomain, "/")
+	}
+
+	now := time.Now().UTC()
+	expiresAt := now.Add(o.Expires)
+	keyTime := fmt.Sprintf("%d;%d", now.Unix(), expiresAt.Unix())
+
+	conditions := []any{
+		map[string]string{"q-sign-algorithm": "sha1"},
+		map[string]string{"q-ak": d.config.SecretID},
+		map[string]string{"q-sign-time": keyTime},
+		map[string]string{"key": key},
+	}
+	if bucket := d.bucketNameFromHost(); bucket != "" {
+		conditions = append(conditions, map[string]string{"bucket": bucket})
+	}
+	if d.config.SessionToken != "" {
+		conditions = append(conditions, map[string]string{"x-cos-security-token": d.config.SessionToken})
+	}
+	if o.HasContentLength {
+		conditions = append(conditions, []any{"content-length-range", o.ContentLengthMin, o.ContentLengthMax})
+	}
+	if o.ContentType != "" {
+		conditions = append(conditions, map[string]string{"Content-Type": o.ContentType})
+	} else if o.ContentTypePrefix != "" {
+		conditions = append(conditions, []any{"starts-with", "$Content-Type", o.ContentTypePrefix})
+	}
+
+	metaKeys := make([]string, 0, len(meta))
+	for k := range meta {
+		metaKeys = append(metaKeys, k)
+	}
+	sort.Strings(metaKeys)
+	for _, k := range metaKeys {
+		conditions = append(conditions, map[string]string{"x-cos-meta-" + k: meta[k]})
+	}
+
+	policyDoc := struct {
+		Expiration string `json:"expiration"`
+		Conditions []any  `json:"conditions"`
+	}{
+		Expiration: expiresAt.Format("2006-01-02T15:04:05.000Z"),
+		Conditions: conditions,
+	}
+	rawPolicy, err := json.Marshal(policyDoc)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	encodedPolicy := base64.StdEncoding.EncodeToString(rawPolicy)
+
+	signKeyMAC := hmac.New(sha1.New, []byte(d.config.SecretKey))
+	_, _ = signKeyMAC.Write([]byte(keyTime))
+	signKey := hex.EncodeToString(signKeyMAC.Sum(nil))
+
+	policyDigest := sha1.Sum(rawPolicy) //nolint:gosec // COS PostObject 规范要求对原始 policy JSON 计算 SHA1
+	stringToSign := hex.EncodeToString(policyDigest[:])
+
+	sigMAC := hmac.New(sha1.New, []byte(signKey))
+	_, _ = sigMAC.Write([]byte(stringToSign))
+	signature := hex.EncodeToString(sigMAC.Sum(nil))
+
+	fields := map[string]string{
+		"key":              key,
+		"policy":           encodedPolicy,
+		"q-sign-algorithm": "sha1",
+		"q-ak":             d.config.SecretID,
+		"q-key-time":       keyTime,
+		"q-signature":      signature,
+	}
+	if d.config.SessionToken != "" {
+		fields["x-cos-security-token"] = d.config.SessionToken
+	}
+	if o.ContentType != "" {
+		fields["Content-Type"] = o.ContentType
+	}
+	for _, k := range metaKeys {
+		fields["x-cos-meta-"+k] = meta[k]
+	}
+
+	return &fs.PostPolicy{
+		URL:       targetURL,
+		Method:    "POST",
+		Fields:    fields,
+		ExpiresAt: expiresAt,
+	}, nil
 }
