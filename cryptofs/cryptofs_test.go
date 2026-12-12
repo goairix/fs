@@ -473,4 +473,16 @@ func TestCryptoFSLargeMultipartPut(t *testing.T) {
 	if _, err = rc2.Read(one[:]); !errors.Is(err, iofs.ErrClosed) {
 		t.Fatalf("Read after Close err = %v, want iofs.ErrClosed", err)
 	}
+
+	// 验证显式 ContentLength 与实际流长度不符时快速报错
+	if err = cfs.Put(ctx, "bad/short.bin", strings.NewReader("abc"), fs.WithContentLength(10)); !errors.Is(err, fs.ErrInvalidArgument) {
+		t.Fatalf("Put short stream err = %v, want ErrInvalidArgument", err)
+	}
+	if err = cfs.Put(ctx, "bad/long.bin", strings.NewReader("0123456789"), fs.WithContentLength(3)); !errors.Is(err, fs.ErrInvalidArgument) {
+		t.Fatalf("Put long stream err = %v, want ErrInvalidArgument", err)
+	}
+	// 验证负数偏移快速返回 ErrInvalidRange
+	if _, err = cfs.Get(ctx, "nonexistent.bin", fs.WithRange(-1, 5)); !errors.Is(err, fs.ErrInvalidRange) {
+		t.Fatalf("Get negative offset err = %v, want ErrInvalidRange", err)
+	}
 }

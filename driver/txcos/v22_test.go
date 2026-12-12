@@ -143,7 +143,12 @@ func TestTXCOSPostPolicyAndTagsAndStorageClass(t *testing.T) {
 	if policy.URL != "https://bkt-1250000000.cos.ap-guangzhou.myqcloud.com" || policy.Method != "POST" {
 		t.Fatalf("unexpected policy URL/Method: %+v", policy)
 	}
-	if policy.Fields["q-ak"] != "AK_COS" || policy.Fields["q-sign-algorithm"] != "sha1" || policy.Fields["x-cos-security-token"] != "STS_COS" || policy.Fields["x-cos-meta-author"] != "cos" {
+	if policy.Fields["q-ak"] != "AK_COS" ||
+		policy.Fields["q-sign-algorithm"] != "sha1" ||
+		policy.Fields["q-key-time"] == "" ||
+		policy.Fields["q-sign-time"] != policy.Fields["q-key-time"] ||
+		policy.Fields["x-cos-security-token"] != "STS_COS" ||
+		policy.Fields["x-cos-meta-author"] != "cos" {
 		t.Fatalf("unexpected COS fields: %+v", policy.Fields)
 	}
 	rawPolicy, err := base64.StdEncoding.DecodeString(policy.Fields["policy"])
@@ -160,8 +165,10 @@ func TestTXCOSPostPolicyAndTagsAndStorageClass(t *testing.T) {
 	if policy.Fields["q-signature"] != wantSig {
 		t.Fatalf("COS q-signature = %q, want %q", policy.Fields["q-signature"], wantSig)
 	}
-	if !strings.Contains(string(rawPolicy), `"bkt-1250000000"`) {
-		t.Fatalf("COS policy missing bucket condition: %s", string(rawPolicy))
+	if !strings.Contains(string(rawPolicy), `"bkt-1250000000"`) ||
+		!strings.Contains(string(rawPolicy), `"q-key-time"`) ||
+		!strings.Contains(string(rawPolicy), `"q-sign-time"`) {
+		t.Fatalf("COS policy missing required conditions: %s", string(rawPolicy))
 	}
 
 	if _, err = drv.SignPostPolicy(ctx, ""); !errors.Is(err, fs.ErrInvalidPath) {

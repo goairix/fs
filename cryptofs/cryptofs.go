@@ -346,7 +346,7 @@ type encryptingReader struct {
 func newEncryptingReader(r io.Reader, aead cipher.AEAD, hdr header) *encryptingReader {
 	plainPtr, plainBuf := borrowBuf(hdr.chunkSize + 1)
 	cipherPtr, cipherBuf := borrowBuf(hdr.chunkSize + TagSize)
-	return &encryptingReader{
+	er := &encryptingReader{
 		r:         r,
 		aead:      aead,
 		hdr:       hdr,
@@ -354,8 +354,31 @@ func newEncryptingReader(r io.Reader, aead cipher.AEAD, hdr header) *encryptingR
 		plainBuf:  plainBuf,
 		cipherPtr: cipherPtr,
 		cipherBuf: cipherBuf,
-		out:       hdr.raw[:],
 	}
+	er.out = er.hdr.raw[:]
+	return er
+}
+
+// exactLenReader 在调用方显式指定 WithContentLength 时校验实际读取长度与声明一致。
+// 短读/超读返回包装 fs.ErrInvalidArgument 的错误（而非 io.ErrUnexpectedEOF），避免被 io.ReadFull 误判为正常尾块结束。
+type exactLenReader struct {
+	r        io.Reader
+	expected int64
+	read     int64
+}
+
+func (l *exactLenReader) Read(p []byte) (int, error) {
+	n, err := l.r.Read(p)
+	if n > 0 {
+		l.read += int64(n)
+		if l.read > l.expected {
+			return 0, fmt.Errorf("cryptofs: input stream exceeded declared ContentLength %d: %w", l.expected, fs.ErrInvalidArgument)
+		}
+	}
+	if errors.Is(err, io.EOF) && l.read < l.expected {
+		return n, fmt.Errorf("cryptofs: input stream truncated (%d < declared ContentLength %d): %w", l.read, l.expected, fs.ErrInvalidArgument)
+	}
+	return n, err
 }
 
 func (e *encryptingReader) release() {
@@ -703,10 +726,17 @@ func (c *cryptoFS) Put(ctx context.Context, p string, r io.Reader, opts ...fs.Pu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	clean, err := fs.CleanPath(p)
+	if err != nil || clean == "" {
+		return fs.WrapPathError("put", p, fs.ErrInvalidPath)
+	}
 	if r == nil {
 		r = bytes.NewReader(nil)
 	}
 	o := fs.ApplyPutOptions(opts...)
+	if o.ContentLength >= 0 {
+		r = &exactLenReader{r: r, expected: o.ContentLength}
+	}
 	hdr, err := newHeader(c.ring.PrimaryID, c.chunkSize)
 	if err != nil {
 		return fs.WrapPathError("put", p, err)
@@ -786,6 +816,9 @@ func (c *cryptoFS) getFull(ctx context.Context, p string) (io.ReadCloser, error)
 }
 
 func (c *cryptoFS) getRange(ctx context.Context, p string, rng *fs.ByteRange) (io.ReadCloser, error) {
+	if rng.Offset < 0 {
+		return nil, fs.WrapPathError("get", p, fs.ErrInvalidRange)
+	}
 	info, err := c.inner.Stat(ctx, p)
 	if err != nil {
 		return nil, err

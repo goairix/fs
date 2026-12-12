@@ -222,6 +222,7 @@ func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPo
 	conditions := []any{
 		map[string]string{"q-sign-algorithm": "sha1"},
 		map[string]string{"q-ak": d.config.SecretID},
+		map[string]string{"q-key-time": keyTime},
 		map[string]string{"q-sign-time": keyTime},
 		map[string]string{"key": key},
 	}
@@ -279,6 +280,7 @@ func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPo
 		"q-sign-algorithm": "sha1",
 		"q-ak":             d.config.SecretID,
 		"q-key-time":       keyTime,
+		"q-sign-time":      keyTime,
 		"q-signature":      signature,
 	}
 	if d.config.SessionToken != "" {
