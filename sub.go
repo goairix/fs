@@ -64,7 +64,12 @@ func (s *subFS) rewriteErr(err error) error {
 		return err
 	}
 	var pe *PathError
-	if errors.As(err, &pe) && pe.Path != "" {
+	if direct, ok := err.(*PathError); ok {
+		pe = direct
+	} else if !errors.As(err, &pe) {
+		return err
+	}
+	if pe != nil && pe.Path != "" {
 		if logical, ok := s.scope.FromBackend(pe.Path); ok {
 			return &PathError{
 				Op:   pe.Op,

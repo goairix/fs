@@ -14,6 +14,13 @@ import (
 
 const downloadCopyBufSize = 32 << 10 // 每个下载 worker 固定 32 KiB 缓冲，避免按 partSize 分配大缓冲
 
+var downloadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, downloadCopyBufSize)
+		return &b
+	},
+}
+
 type downloadMeta struct {
 	ETag      string       `json:"etag"`
 	Size      int64        `json:"size"`
@@ -170,11 +177,11 @@ func DownloadToFile(ctx context.Context, fsys FS, p, localPath string, opts ...D
 
 	var metaMu sync.Mutex
 	onPartDone := func(partIdx int) error {
-		metaMu.Lock()
-		defer metaMu.Unlock()
 		if serr := dataFile.Sync(); serr != nil {
 			return serr
 		}
+		metaMu.Lock()
+		defer metaMu.Unlock()
 		meta.Completed[partIdx] = true
 		return saveDownloadMetaAtomic(metaPath, meta)
 	}
@@ -238,7 +245,7 @@ func downloadSingleStream(ctx context.Context, fsys FS, cleanPath string, expect
 	}
 	defer func() { _ = rc.Close() }()
 
-	written, err := copyStreamToWriterAt(rc, dst, 0, expectedSize, tracker)
+	written, err := copyStreamToWriterAt(ctx, rc, dst, 0, expectedSize, tracker)
 	if err != nil {
 		return err
 	}
@@ -296,7 +303,9 @@ func downloadParts(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			buf := make([]byte, downloadCopyBufSize)
+			bufPtr := downloadBufPool.Get().(*[]byte)
+			defer downloadBufPool.Put(bufPtr)
+			buf := *bufPtr
 			for job := range jobs {
 				if partCtx.Err() != nil {
 					continue
@@ -373,7 +382,7 @@ func fetchRangePart(
 	}
 	defer func() { _ = rc.Close() }()
 
-	written, err := copyStreamToWriterAtBuf(rc, dst, offset, length, buf, tracker)
+	written, err := copyStreamToWriterAtBuf(ctx, rc, dst, offset, length, buf, tracker)
 	if err != nil {
 		return err
 	}
@@ -383,14 +392,18 @@ func fetchRangePart(
 	return nil
 }
 
-func copyStreamToWriterAt(r io.Reader, dst io.WriterAt, baseOffset, maxBytes int64, tracker *progressTracker) (int64, error) {
-	buf := make([]byte, downloadCopyBufSize)
-	return copyStreamToWriterAtBuf(r, dst, baseOffset, maxBytes, buf, tracker)
+func copyStreamToWriterAt(ctx context.Context, r io.Reader, dst io.WriterAt, baseOffset, maxBytes int64, tracker *progressTracker) (int64, error) {
+	bufPtr := downloadBufPool.Get().(*[]byte)
+	defer downloadBufPool.Put(bufPtr)
+	return copyStreamToWriterAtBuf(ctx, r, dst, baseOffset, maxBytes, *bufPtr, tracker)
 }
 
-func copyStreamToWriterAtBuf(r io.Reader, dst io.WriterAt, baseOffset, maxBytes int64, buf []byte, tracker *progressTracker) (int64, error) {
+func copyStreamToWriterAtBuf(ctx context.Context, r io.Reader, dst io.WriterAt, baseOffset, maxBytes int64, buf []byte, tracker *progressTracker) (int64, error) {
 	var written int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
 		n, rerr := r.Read(buf)
 		if n > 0 {
 			if written+int64(n) > maxBytes {

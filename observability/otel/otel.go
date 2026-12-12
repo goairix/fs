@@ -138,10 +138,12 @@ func (w *wrappedFS) startSpan(ctx context.Context, op, p string) (context.Contex
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	attrs := []attribute.KeyValue{
+	var attrBuf [3]attribute.KeyValue
+	attrs := attrBuf[:0]
+	attrs = append(attrs,
 		attribute.String("fs.driver", w.driver),
 		attribute.String("fs.op", op),
-	}
+	)
 	if p != "" {
 		pathVal := p
 		if w.redactor != nil {
@@ -160,15 +162,20 @@ func (w *wrappedFS) startSpan(ctx context.Context, op, p string) (context.Contex
 
 func (w *wrappedFS) endSpan(ctx context.Context, span trace.Span, op string, start time.Time, err error, direction string, nbytes int64) {
 	elapsed := time.Since(start).Seconds()
-	metricAttrs := []attribute.KeyValue{
+	recording := span.IsRecording()
+	var metricBuf [4]attribute.KeyValue
+	metricAttrs := metricBuf[:0]
+	metricAttrs = append(metricAttrs,
 		attribute.String("fs.driver", w.driver),
 		attribute.String("fs.op", op),
-	}
+	)
 	if err != nil {
 		et := errorType(err)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		span.SetAttributes(attribute.String("fs.error_type", et))
+		if recording {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			span.SetAttributes(attribute.String("fs.error_type", et))
+		}
 		metricAttrs = append(metricAttrs,
 			attribute.String("fs.status", "error"),
 			attribute.String("fs.error_type", et),
@@ -177,20 +184,25 @@ func (w *wrappedFS) endSpan(ctx context.Context, span trace.Span, op string, sta
 		metricAttrs = append(metricAttrs, attribute.String("fs.status", "ok"))
 	}
 	if nbytes > 0 {
-		span.SetAttributes(attribute.Int64("fs.bytes", nbytes))
+		if recording {
+			span.SetAttributes(attribute.Int64("fs.bytes", nbytes))
+		}
 		if w.bytesCounter != nil && direction != "" {
-			w.bytesCounter.Add(ctx, nbytes, metric.WithAttributes(
+			w.bytesCounter.Add(ctx, nbytes, metric.WithAttributeSet(attribute.NewSet(
 				attribute.String("fs.driver", w.driver),
 				attribute.String("fs.op", op),
 				attribute.String("fs.direction", direction),
-			))
+			)))
 		}
 	}
-	if w.duration != nil {
-		w.duration.Record(ctx, elapsed, metric.WithAttributes(metricAttrs...))
-	}
-	if w.operations != nil {
-		w.operations.Add(ctx, 1, metric.WithAttributes(metricAttrs...))
+	if w.duration != nil || w.operations != nil {
+		opt := metric.WithAttributeSet(attribute.NewSet(metricAttrs...))
+		if w.duration != nil {
+			w.duration.Record(ctx, elapsed, opt)
+		}
+		if w.operations != nil {
+			w.operations.Add(ctx, 1, opt)
+		}
 	}
 	span.End()
 }
