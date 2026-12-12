@@ -3,7 +3,7 @@ module github.com/goairix/fs/observability/otel/v2
 go 1.25.0
 
 require (
-	github.com/goairix/fs/v2 v2.0.0
+	github.com/goairix/fs/v2 v2.1.0
 	go.opentelemetry.io/otel v1.46.0
 	go.opentelemetry.io/otel/metric v1.46.0
 	go.opentelemetry.io/otel/sdk v1.46.0
