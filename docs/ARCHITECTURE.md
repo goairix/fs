@@ -97,7 +97,10 @@ flowchart TB
 │   ├── hwobs/            # 独立子模块: github.com/goairix/fs/driver/hwobs/v2
 │   └── txcos/            # 独立子模块: github.com/goairix/fs/driver/txcos/v2
 ├── memfs/                # 纯内存文件系统（归属根模块）
+├── cryptofs/             # 透明客户端分块 AES-256-GCM 加密子包（归属根模块，纯标准库）
 ├── fstest/               # 跨驱动一致性测试套件（归属根模块）
+├── observability/
+│   └── otel/             # 独立子模块: github.com/goairix/fs/observability/otel/v2
 ├── examples/             # 各驱动可运行示例程序
 └── docs/                 # 架构文档与迁移指南
 ```
@@ -148,21 +151,23 @@ type FS interface {
 | `fs.MultipartUploader` | `fs.AsMultipartUploader` | `InitMultipart`、`UploadPart`、`CompleteMultipart`、`AbortMultipart`、`ListMultiparts`、`ListParts` | 大文件分片上传、断点续传、直传编排 |
 | `fs.URLResolver` | `fs.AsURLResolver` | `URL`、`ParsePath` | 生成对象访问 URL 及反解逻辑路径 |
 | `fs.URLSigner` | `fs.AsURLSigner` | `SignGetURL`、`SignPutURL` | 私有桶临时下载/客户端直传预签名 |
+| `fs.PostPolicySigner` | `fs.AsPostPolicySigner` | `SignPostPolicy` | 浏览器/客户端 `multipart/form-data` 表单直传策略签名 |
 | `fs.MetadataUpdater` | `fs.AsMetadataUpdater` | `GetMetadata`、`SetMetadata` | 读写对象自定义 `x-*-meta-*` 头 |
+| `fs.Tagger` | `fs.AsTagger` | `GetTags`、`SetTags`、`DeleteTags` | 读写与删除对象标签（生命周期/成本分摊） |
 | `fs.BatchDeleter` | `fs.AsBatchDeleter` | `DeleteBatch` | 批量删除（云存储按 1000/批分批提交） |
 | `fs.NativeFileFS` | `fs.AsNativeFileFS` | `OpenFile` | 获取支持随机读写的 POSIX 原生 `fs.File` 句柄 |
 
 ### 3.3 驱动能力矩阵
 
-| 驱动 | `FS` | `MultipartUploader` | `URLResolver` | `URLSigner` | `MetadataUpdater` | `BatchDeleter` | `NativeFileFS` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `memfs` | ✅ | ✅ | ✅（模拟） | ✅（模拟） | ✅ | ✅ | ❌ |
-| `driver/local` | ✅ | ✅ | 条件（`BaseURL != ""`） | ❌ | ❌ | ✅ | ✅ |
-| `driver/s3/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| `driver/minio/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| `driver/alioss/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| `driver/hwobs/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| `driver/txcos/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 驱动 | `FS` | `MultipartUploader` | `URLResolver` | `URLSigner` | `PostPolicySigner` | `MetadataUpdater` | `Tagger` | `BatchDeleter` | `NativeFileFS` | `WithStorageClass` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `memfs` | ✅ | ✅ | ✅（模拟） | ✅（模拟） | ✅（模拟） | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/local` | ✅ | ✅ | 条件（`BaseURL != ""`） | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | 忽略 |
+| `driver/s3/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/minio/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/alioss/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/hwobs/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/txcos/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
 
 > **为什么 `driver/local` 仅在配置 `BaseURL` 时实现 `URLResolver`？**
 > 当未配置 `BaseURL` 时，本地磁盘并不具备对外可访问的 HTTP URL；`local.New` 返回不含 `URLResolver` 方法集的实例，使 `fs.AsURLResolver(drv)` 准确返回 `false`，严格贯彻“宁可不实现，不做半实现”。
@@ -184,7 +189,9 @@ type FS interface {
 | `WithConcurrency(n)` | `CopyDir` / `MoveDir` / `DeleteDir` | `DefaultConcurrency = 4` |
 | `WithExpires(d)` / `WithCDNDomain(domain)` | `URL` / `SignGetURL` / `SignPutURL` | `DefaultSignExpires = 15m`、`MaxSignExpires = 7d` |
 | `WithPrefix(prefix)` | `ListMultiparts` | 空（列出当前 `SubPath` 下分片） |
-| `WithPartSize(n)` / `WithUploadConcurrency(n)` | `Upload` | `DefaultPartSize = 8 MiB`（`MinPartSize = 5 MiB`）、并发 `4` |
+| `WithPartSize(n)` / `WithUploadConcurrency(n)` | `Upload` / `CopyBetween` / `Download` | `DefaultPartSize = 8 MiB`（上传下限 `5 MiB`，下载无 5 MiB 下限）、并发 `4` |
+| `WithStorageClass(sc)` | `Put` / `Upload` / `InitMultipart` / `CopyBetween` | 内置 `StorageStandard` / `StorageInfrequentAccess` / `StorageArchive` / `StorageColdArchive`，亦支持透传厂商原生枚举 |
+| `WithContentLengthRange(min, max)` / `WithContentTypePrefix(prefix)` | `SignPostPolicy` | 表单直传大小范围与 MIME 前缀约束（`WithContentType` 与 `WithContentTypePrefix` 互斥） |
 
 ---
 
@@ -298,6 +305,31 @@ flowchart LR
 - **跨驱动流式迁移 `fs.CopyBetween`**：流式衔接 `srcFS.Get` → 长度校验 reader（源流提前截断或超长立即报错并触发目标 Abort）→ `fs.Upload`，默认透传 `ObjectInfo` 中的 `ContentType` 与 `Metadata`（`WithOverwrite(false)` 采用先 `Exists` 再写入的非原子检查）。
 - **并发分片下载 `fs.Download` / `fs.DownloadToFile`**：每个 worker 仅使用固定 32 KiB 缓冲流式 `WriteAt`，逐片校验字节数并在多片完成后复核远端 `ETag`/`Size` 防静默拼花；`DownloadToFile` 未开续传时用 `os.CreateTemp` 写入后原子 `Rename`，开启 `WithResume(true)` 且远端有 `ETag` 时每片先 `Sync` 数据文件再原子落盘 `.fsdownload.meta` 支持崩溃续传。
 - **OpenTelemetry 装饰器 `observability/otel/v2`**：独立子模块，`otel.Wrap(fsys, opts...)` 自动记录 Trace Span（`fs.<op>`）与低基数 Metrics（`fs.client.operation.duration`、`fs.client.operations`、`fs.client.bytes`，Metric 严禁带 `fs.path` 标签）；`Put`/`UploadPart` 不包装 `io.ReadSeeker`；`Get` 返回流用 `sync.Once` 保证 `Close` 幂等记账；`otel.Wrap(...).Close()` **转发关闭底层 `fsys`**（持有所有权，与 `fs.Sub` 相反）。
+
+### 5.7 表单直传、对象标签、存储类型与透明加密（v2.2+）
+
+- **客户端表单直传 `fs.PostPolicySigner`**：
+  - `SignPostPolicy(ctx, path, opts...) (*fs.PostPolicy, error)` 生成 `multipart/form-data` 表单直传地址与签名字段（`URL`、`Method: "POST"`、`Fields`、`ExpiresAt`）；客户端提交时须将 `Fields` 置于 `file` 字段之前；
+  - 统一最小交集选项：`WithExpires`、`WithContentLengthRange(min, max)`、`WithContentType`、`WithContentTypePrefix`、`WithMetadata`、`WithCDNDomain`；
+  - `WithContentTypePrefix` 仅写入策略 `starts-with` 条件，不在 `Fields` 中预填不完整的 `Content-Type`（由客户端提交真实 MIME 类型）；
+  - 各云驱动实现：`s3`（`PresignPostObject`）、`minio`（`PresignedPostPolicy`）、`alioss`（OSS V4 `OSS4-HMAC-SHA256` 表单签名）、`hwobs`（OBS PostObject HMAC-SHA1）、`txcos`（COS PostObject HMAC-SHA1）。
+- **对象标签 `fs.Tagger` 与存储类型 `fs.WithStorageClass`**：
+  - `Tagger` 提供 `GetTags`、`SetTags`（整组替换，空 map 等价清空）、`DeleteTags`；`fs.ValidateTags` 统一校验单对象最多 10 对、key ≤ 128 字节、value ≤ 256 字节、禁止控制字符；`driver/s3` 在自定义 Endpoint 上对 `PutObjectTagging` 自动挂载 `Content-MD5` 中间件兼容 MinIO/Ceph/COS/OSS；
+  - `StorageClass` 枚举映射：
+
+| `fs.StorageClass` | `driver/s3` & `minio` | `driver/alioss` | `driver/hwobs` | `driver/txcos` |
+| --- | --- | --- | --- | --- |
+| `StorageStandard` | `STANDARD` | `Standard` | `STANDARD` | `STANDARD` |
+| `StorageInfrequentAccess` | `STANDARD_IA` | `IA` | `WARM` | `STANDARD_IA` |
+| `StorageArchive` | `GLACIER` | `Archive` | `COLD` | `ARCHIVE` |
+| `StorageColdArchive` | `DEEP_ARCHIVE` | `ColdArchive` | `DEEP_ARCHIVE` | `DEEP_ARCHIVE` |
+| 其他自定义字符串 | 原样透传 | 原样透传 | 原样透传 | 原样透传 |
+
+- **透明客户端加密 `github.com/goairix/fs/v2/cryptofs`**：
+  - 归属根模块、纯标准库实现（`crypto/aes`、`crypto/cipher`、`crypto/hkdf`、`crypto/rand`、`crypto/sha256`），零第三方依赖；
+  - **密文格式（v1）**：32 字节固定文件头（Magic `"FSCR"` + Version `1` + Flags `0` + `KeyID` + `ChunkSize` 默认 64 KiB + 16 字节随机 `Salt`）+ 分块 AES-256-GCM（每块 ≤ `ChunkSize` 明文 + 16 字节 Tag）；每对象数据密钥通过 `HKDF-SHA256(masterKey, salt)` 派生；Nonce 与 AAD 绑定 `chunkIndex`、`isFinal` 与完整文件头防重排/截断/篡改，且**不绑定对象路径**以确保服务端 `Copy`/`Move` 后仍可解密；
+  - **密钥轮换**：通过 `KeyRing{PrimaryID, Keys}` 支持多版本密钥无停机轮换（写入用 `PrimaryID`，读取按头部 `KeyID` 自动选钥，缺失时返回 `ErrUnknownKeyID`）；
+  - **透明语义与能力边界**：`Stat`/`List` 自动换算为明文大小；全量 `Get` 仅需 1 次底层请求流式解密；`Get(WithRange)` 自动按块边界换算密文范围支持随机读与 HTTP 206；`Put` 流式加密后委托底层 `fs.Upload` 保留大文件并发分片上传；严格**不暴露** `URLResolver`/`URLSigner`/`PostPolicySigner`/`NativeFileFS`/`MultipartUploader`，仅安全透传 `MetadataUpdater`/`BatchDeleter`/`Tagger`。
 
 ---
 

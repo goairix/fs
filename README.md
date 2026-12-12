@@ -14,11 +14,11 @@
 
 ## 核心特性
 
-- **根模块零第三方依赖**：`github.com/goairix/fs/v2` 纯标准库实现，内置核心接口、流式上传器、迭代器、`io/fs` 适配器、内存实现 `memfs`、一致性测试套件 `fstest` 及本地驱动 `driver/local`。
+- **根模块零第三方依赖**：`github.com/goairix/fs/v2` 纯标准库实现，内置核心接口、流式上传器、迭代器、`io/fs` 适配器、透明分块加密 `cryptofs`、内存实现 `memfs`、一致性测试套件 `fstest` 及本地驱动 `driver/local`。
 - **云存储驱动按需独立引入**：AWS S3 / S3 兼容、MinIO、阿里云 OSS（官方 SDK v2 + V4 签名）、华为云 OBS、腾讯云 COS 均为独立 Go 子模块，互不污染依赖树。
-- **小核心 + 可选能力接口**：`fs.FS` 保持精简并在 v2 内冻结，高级能力通过 `fs.As*` 安全探测，杜绝半实现与静默空操作。
+- **小核心 + 可选能力接口**：`fs.FS` 保持精简并在 v2 内冻结，高级能力（分片上传、预签名、客户端表单直传 `PostPolicySigner`、对象标签 `Tagger`、存储类型 `WithStorageClass` 等）通过 `fs.As*` 安全探测，杜绝半实现与静默空操作。
 - **跨驱动统一语义**：统一路径规范、`SubPath` 全链路透明隔离、标准哨兵错误、`ByteRange` 边界、分页游标、UTC 秒级 `ModTime` 与元数据约束。
-- **大文件与流式友好**：内置 `fs.Upload`、`fs.Download` / `fs.DownloadToFile`（并发分片 + ETag 校验断点续传）、`fs.CopyBetween`（跨驱动流式迁移）、`fs.OpenWriter` 与 `fs.WithProgress`；超大对象服务端拷贝自动切换分片拷贝；目录批量删拷全程流式低内存。
+- **大文件、加密与流式友好**：内置 `fs.Upload`、`fs.Download` / `fs.DownloadToFile`（并发分片 + ETag 校验断点续传）、`fs.CopyBetween`（跨驱动流式迁移）、`fs.OpenWriter`、`fs.WithProgress` 与 `cryptofs`（纯标准库分块 AES-256-GCM 透明加密，支持随机读与密钥轮换）；超大对象服务端拷贝自动切换分片拷贝；目录批量删拷全程流式低内存。
 - **多租户与可观测性**：内置零连接开销的多租户视图 `fs.Sub(fsys, subPath)`；提供独立子模块 `observability/otel/v2` 一行接入 OpenTelemetry Tracing 与低基数 Metrics。
 - **安全本地沙箱**：`driver/local` 基于 Go `os.Root` 防止符号链接逃逸，原子写入文件，支持通过 `MultipartStorage` 接口自定义分片状态存储。
 
@@ -30,7 +30,7 @@
 
 | 模块 | 说明 | 底层依赖 | 安装命令 |
 | --- | --- | --- | --- |
-| `github.com/goairix/fs/v2` | 核心接口、工具、`driver/local`、`memfs`、`fstest` | 零第三方依赖（纯标准库） | `go get github.com/goairix/fs/v2` |
+| `github.com/goairix/fs/v2` | 核心接口、工具、`driver/local`、`cryptofs`、`memfs`、`fstest` | 零第三方依赖（纯标准库） | `go get github.com/goairix/fs/v2` |
 | `github.com/goairix/fs/driver/s3/v2` | AWS S3 及 S3 兼容存储（R2 / Ceph / MinIO 等） | `aws-sdk-go-v2/service/s3` | `go get github.com/goairix/fs/driver/s3/v2` |
 | `github.com/goairix/fs/driver/minio/v2` | MinIO 对象存储 | `minio-go/v7` | `go get github.com/goairix/fs/driver/minio/v2` |
 | `github.com/goairix/fs/driver/alioss/v2` | 阿里云 OSS（V4 签名） | `alibabacloud-oss-go-sdk-v2` | `go get github.com/goairix/fs/driver/alioss/v2` |
@@ -140,6 +140,24 @@ if err := w.Close(); err != nil {
 // 适配标准库 io/fs.FS（实现 io.Seeker，可直接对接 http.FileServer 支持 HTTP 206 Range）
 stdFS := fs.ToIOFS(ctx, drv)
 raw, err := iofs.ReadFile(stdFS, "docs/hello.txt")
+
+// 透明客户端分块 AES-256-GCM 加密（纯标准库，支持 KeyRing 密钥轮换与 HTTP 206 随机读）
+ring, _ := cryptofs.NewSingleKey(masterKey32Bytes)
+encFS, _ := cryptofs.Wrap(drv, ring)
+_ = encFS.Put(ctx, "vault/secret.bin", strings.NewReader("top secret"))
+
+// 客户端表单直传（PostPolicySigner）与对象标签（Tagger）
+if ps, ok := fs.AsPostPolicySigner(drv); ok {
+	policy, _ := ps.SignPostPolicy(ctx, "uploads/avatar.png",
+		fs.WithExpires(10*time.Minute),
+		fs.WithContentLengthRange(1, 5<<20),
+		fs.WithContentTypePrefix("image/"),
+	)
+	fmt.Println(policy.URL, policy.Fields)
+}
+if tg, ok := fs.AsTagger(drv); ok {
+	_ = tg.SetTags(ctx, "docs/hello.txt", fs.Tags{"env": "prod", "tier": "hot"})
+}
 ```
 
 更多云驱动（S3 / MinIO / 阿里云 OSS / 华为云 OBS / 腾讯云 COS）完整用法见 [examples/](examples/)。
@@ -148,17 +166,17 @@ raw, err := iofs.ReadFile(stdFS, "docs/hello.txt")
 
 ## 驱动能力矩阵
 
-| 驱动 | `FS` | `MultipartUploader` | `URLResolver` | `URLSigner` | `MetadataUpdater` | `BatchDeleter` | `NativeFileFS` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `memfs` | ✅ | ✅ | ✅（模拟） | ✅（模拟） | ✅ | ✅ | ❌ |
-| `driver/local` | ✅ | ✅ | 条件（`BaseURL != ""`） | ❌ | ❌ | ✅ | ✅ |
-| `driver/s3/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| `driver/minio/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| `driver/alioss/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| `driver/hwobs/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| `driver/txcos/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 驱动 | `FS` | `MultipartUploader` | `URLResolver` | `URLSigner` | `PostPolicySigner` | `MetadataUpdater` | `Tagger` | `BatchDeleter` | `NativeFileFS` | `WithStorageClass` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `memfs` | ✅ | ✅ | ✅（模拟） | ✅（模拟） | ✅（模拟） | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/local` | ✅ | ✅ | 条件（`BaseURL != ""`） | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | 忽略 |
+| `driver/s3/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/minio/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/alioss/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/hwobs/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| `driver/txcos/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
 
-使用 `fs.AsMultipartUploader`、`fs.AsURLResolver`、`fs.AsURLSigner`、`fs.AsMetadataUpdater`、`fs.AsBatchDeleter`、`fs.AsNativeFileFS` 进行能力探测（经 `fs.Sub`、`otel.Wrap` 等装饰器包装后必须使用 `fs.As*`，不要裸类型断言）。
+使用 `fs.AsMultipartUploader`、`fs.AsURLResolver`、`fs.AsURLSigner`、`fs.AsPostPolicySigner`、`fs.AsMetadataUpdater`、`fs.AsTagger`、`fs.AsBatchDeleter`、`fs.AsNativeFileFS` 进行能力探测（经 `fs.Sub`、`otel.Wrap`、`cryptofs.Wrap` 等装饰器包装后必须使用 `fs.As*`，不要裸类型断言）。
 
 ---
 
