@@ -25,14 +25,14 @@ emit_kv() {
 parse_and_validate_tag() {
     [[ -n "$TAG" ]] || die "TAG env var is required"
 
-    # 仅接受 v2 根模块或 driver/<name>/v2.* 子模块 tag
-    local re='^(driver/[a-z0-9-]+/)?(v2\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$'
+    # 仅接受 v2 根模块或 driver/<name>/v2.*、observability/<name>/v2.* 子模块 tag
+    local re='^((driver|observability)/[a-z0-9-]+/)?(v2\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$'
     if [[ ! "$TAG" =~ $re ]]; then
         die "invalid v2 tag format: '$TAG'"
     fi
 
     TAG_PREFIX="${BASH_REMATCH[1]}"
-    VERSION="${BASH_REMATCH[2]}"
+    VERSION="${BASH_REMATCH[3]}"
 
     if [[ -z "$TAG_PREFIX" ]]; then
         MODULE_DIR="."
@@ -291,8 +291,11 @@ cmd_verify() {
     fi
 
     # 仅对本仓库刚发布的模块直连 GitHub，避免紧接发布子模块时被 proxy.golang.org 负缓存阻塞；
-    # 所有第三方依赖仍正常走 GOPROXY 与 GOSUMDB 校验。
-    (cd "$MODULE_DIR" && GOWORK=off GONOPROXY="github.com/goairix/fs/*" GONOSUMDB="github.com/goairix/fs/*" go mod tidy)
+    # Go 的 module.MatchPrefixPatterns 中 * 不跨 / 匹配，使用无 /* 前缀即可覆盖所有深层子模块，
+    # 同时追加保留调用环境已有的 GONOPROXY/GONOSUMDB；所有第三方依赖仍正常走 GOPROXY 与 GOSUMDB 校验。
+    local noproxy="${GONOPROXY:+${GONOPROXY},}github.com/goairix/fs"
+    local nosumdb="${GONOSUMDB:+${GONOSUMDB},}github.com/goairix/fs"
+    (cd "$MODULE_DIR" && GOWORK=off GONOPROXY="$noproxy" GONOSUMDB="$nosumdb" go mod tidy)
 
     local tidy_dirty="0"
     if ! cmp -s "${backup_dir}/go.mod" "$gomod"; then
@@ -320,7 +323,7 @@ cmd_verify() {
     fi
 
     # 4. GOWORK=off go vet 与 go test -race
-    (cd "$MODULE_DIR" && GOWORK=off GONOPROXY="github.com/goairix/fs/*" GONOSUMDB="github.com/goairix/fs/*" go vet ./... && GOWORK=off GONOPROXY="github.com/goairix/fs/*" GONOSUMDB="github.com/goairix/fs/*" go test -count=1 -race ./...)
+    (cd "$MODULE_DIR" && GOWORK=off GONOPROXY="$noproxy" GONOSUMDB="$nosumdb" go vet ./... && GOWORK=off GONOPROXY="$noproxy" GONOSUMDB="$nosumdb" go test -count=1 -race ./...)
 }
 
 cmd_publish() {

@@ -93,7 +93,7 @@ package fs
 const Version = "v2"
 EOF
 
-mkdir -p "${REPO}/driver/local" "${REPO}/driver/s3" "${REPO}/examples"
+mkdir -p "${REPO}/driver/local" "${REPO}/driver/s3" "${REPO}/observability/otel" "${REPO}/examples"
 
 cat > "${REPO}/driver/local/local.go" <<'EOF'
 package local
@@ -113,6 +113,20 @@ cat > "${REPO}/driver/s3/s3.go" <<'EOF'
 package s3
 
 const Name = "s3"
+EOF
+
+cat > "${REPO}/observability/otel/go.mod" <<'EOF'
+module github.com/goairix/fs/observability/otel/v2
+
+go 1.25.0
+
+require github.com/goairix/fs/v2 v2.1.0
+EOF
+
+cat > "${REPO}/observability/otel/otel.go" <<'EOF'
+package otel
+
+const Name = "otel"
 EOF
 
 cat > "${REPO}/examples/go.mod" <<'EOF'
@@ -225,8 +239,37 @@ out="$(cd "$REPO" && TAG=v2.1.0 DRY_RUN=1 bash "$RELEASE_SH" resolve)"
 assert_eq "$(get_kv "$out" latest)" "true" "v2.1.0 is latest"
 assert_eq "$(get_kv "$out" previous_tag)" "v2.0.1" "v2.1.0 previous_tag is v2.0.1 (stable only)"
 
-# 6. 格式与路径失败用例
-for bad_tag in "foo" "v2.0" "v0.3.15" "v1.0.0" "driver/unknown/v2.0.0"; do
+# 6. observability/otel/v2.1.0 子模块校验
+echo "// otel feat" >> "${REPO}/observability/otel/otel.go"
+git -C "$REPO" add observability/otel/otel.go
+git -C "$REPO" commit -q -m "feat(otel): add tracing wrapper"
+git -C "$REPO" tag observability/otel/v2.1.0
+
+out="$(cd "$REPO" && TAG=observability/otel/v2.1.0 DRY_RUN=1 bash "$RELEASE_SH" resolve)"
+assert_eq "$(get_kv "$out" module_dir)" "observability/otel" "otel module_dir"
+assert_eq "$(get_kv "$out" module_path)" "github.com/goairix/fs/observability/otel/v2" "otel module_path"
+assert_eq "$(get_kv "$out" title)" "observability/otel v2.1.0" "otel title"
+assert_eq "$(get_kv "$out" prerelease)" "false" "otel prerelease"
+assert_eq "$(get_kv "$out" latest)" "false" "otel latest"
+notes="$(cat "$(get_kv "$out" notes_file)")"
+assert_contains "$notes" "feat(otel): add tracing wrapper" "otel notes include otel commit"
+assert_not_contains "$notes" "handle edge case" "otel notes exclude driver/local"
+assert_contains "$notes" "go get github.com/goairix/fs/observability/otel/v2@v2.1.0" "otel install cmd"
+
+# 7. GONOPROXY/GONOSUMDB 追加格式（不得使用 /* 且保留原值）
+if grep -q 'github.com/goairix/fs/\*' "$RELEASE_SH"; then
+    fail "release.sh must not use github.com/goairix/fs/* (does not match nested submodules)"
+else
+    pass "release.sh uses prefix github.com/goairix/fs without /*"
+fi
+if (cd "$REPO" && TAG=v2.0.0 GONOPROXY="corp.example.com" GONOSUMDB="corp.example.com" bash "$RELEASE_SH" verify >/dev/null 2>&1); then
+    pass "verify preserves pre-set GONOPROXY/GONOSUMDB"
+else
+    fail "verify failed with pre-set GONOPROXY/GONOSUMDB"
+fi
+
+# 8. 格式与路径失败用例
+for bad_tag in "foo" "v2.0" "v0.3.15" "v1.0.0" "driver/unknown/v2.0.0" "other/foo/v2.1.0"; do
     if (cd "$REPO" && TAG="$bad_tag" DRY_RUN=1 bash "$RELEASE_SH" resolve >/dev/null 2>&1); then
         fail "expected failure for invalid tag '$bad_tag'"
     else

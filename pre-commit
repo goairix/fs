@@ -72,7 +72,7 @@ if [[ -n "$files" ]]; then
     fi
 
     if $PASS; then
-        for mod in driver/*/go.mod; do
+        for mod in driver/*/go.mod observability/*/go.mod; do
             [ -f "$mod" ] || continue
             dir=$(dirname "$mod")
             check_module "$dir" "" || { PASS=false; break; }

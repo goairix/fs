@@ -5,6 +5,7 @@ on:
     tags:
       - "v2.*"
       - "driver/*/v2.*"
+      - "observability/*/v2.*"
   workflow_dispatch:
     inputs:
       tag:

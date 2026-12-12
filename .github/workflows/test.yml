@@ -51,32 +51,28 @@ jobs:
       - name: Configure Go workspace for multi-module testing
         run: |
           go work init .
-          fs_ver="$(awk '/github\.com\/goairix\/fs\/v2[[:space:]]+/ { print $NF; exit }' driver/s3/go.mod)"
-          if [ -n "$fs_ver" ]; then
-            go work edit -replace "github.com/goairix/fs/v2@${fs_ver}=."
-          fi
-          for mod in driver/*/go.mod; do
+          go work edit -replace "github.com/goairix/fs/v2=."
+          for mod in driver/*/go.mod observability/*/go.mod; do
+            [ -f "$mod" ] || continue
             dir=$(dirname "$mod")
             go work use "./$dir"
-            name=$(basename "$dir")
-            if [ -f examples/go.mod ]; then
-              drv_ver="$(awk -v m="github.com/goairix/fs/driver/${name}/v2" '$1 == m { print $2; exit }' examples/go.mod)"
-              if [ -n "$drv_ver" ]; then
-                go work edit -replace "github.com/goairix/fs/driver/${name}/v2@${drv_ver}=./$dir"
-              fi
+            mod_path=$(awk '$1 == "module" { print $2; exit }' "$mod")
+            if [ -n "$mod_path" ]; then
+              go work edit -replace "${mod_path}=./$dir"
             fi
           done
           if [ -f examples/go.mod ]; then
             go work use ./examples
           fi
-      - name: Vet and test driver modules
+      - name: Vet and test driver and extension modules
         env:
           FS_IT_MINIO: "1"
           FS_IT_MINIO_ENDPOINT: "http://127.0.0.1:9000"
           FS_IT_MINIO_ACCESS_KEY: "minioadmin"
           FS_IT_MINIO_SECRET_KEY: "minioadmin"
         run: |
-          for mod in driver/*/go.mod; do
+          for mod in driver/*/go.mod observability/*/go.mod; do
+            [ -f "$mod" ] || continue
             dir=$(dirname "$mod")
             echo "=== Testing $dir ==="
             (cd "$dir" && go vet ./... && go test -count=1 -race ./...)

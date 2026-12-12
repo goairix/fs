@@ -289,6 +289,16 @@ flowchart LR
 - 所有驱动的 `Close()` 均为并发安全且幂等；关闭后的操作统一返回包装了 `io/fs.ErrClosed` 的错误。
 - `driver/minio` 取消分页/删除通道时通过 `done` 通道及时通知生产者退出，杜绝 goroutine 泄漏；`driver/txcos` 排空残余 HTTP 响应体以复用 HTTP/1.1 Keep-Alive 连接，并在 `Close()` 时释放自建 `http.Client` 空闲连接。
 
+### 5.6 多租户子视图、跨驱动迁移、并发下载与可观测性（v2.1+）
+
+- **能力委托协议（`XxxProvider`）**：`fs.As*` 探测函数支持“直接断言 → 委托接口（`MultipartUploaderProvider` 等）”两段式探测。装饰器（如 `fs.Sub`、`otel.Wrap` 或业务中间件）只需单一结构体实现 `fs.FS` 并按需实现 `AsXxx()`，即可精确透传底层能力而不会误暴露未实现的接口。
+  - 契约：经装饰器包装后必须通过 `fs.As*` 探测能力（裸类型断言会返回 `false`）；实现 `AsXxx()` 时禁止对自身调用 `fs.AsXxx(self)`。
+- **多租户子视图 `fs.Sub(fsys, subPath)`**：复用底层客户端与连接池，对 13 个核心方法与 6 个可选能力全链路执行 `PathScope` 映射与越界过滤（`ListMultiparts` 空前缀映射为 `subPath/` 防止命中兄弟前缀）。`sub.Close()` **仅关闭子视图自身**，绝不关闭底层父 `FS`。
+- **统一进度回调 `fs.WithProgress`**：上传按分片粒度上报（不包装 reader，保留驱动快路径与云 SDK 自动重试）；下载按 64 KiB 步长字节级节流上报；所有回调串行且单调递增。
+- **跨驱动流式迁移 `fs.CopyBetween`**：流式衔接 `srcFS.Get` → 长度校验 reader（源流提前截断或超长立即报错并触发目标 Abort）→ `fs.Upload`，默认透传 `ObjectInfo` 中的 `ContentType` 与 `Metadata`（`WithOverwrite(false)` 采用先 `Exists` 再写入的非原子检查）。
+- **并发分片下载 `fs.Download` / `fs.DownloadToFile`**：每个 worker 仅使用固定 32 KiB 缓冲流式 `WriteAt`，逐片校验字节数并在多片完成后复核远端 `ETag`/`Size` 防静默拼花；`DownloadToFile` 未开续传时用 `os.CreateTemp` 写入后原子 `Rename`，开启 `WithResume(true)` 且远端有 `ETag` 时每片先 `Sync` 数据文件再原子落盘 `.fsdownload.meta` 支持崩溃续传。
+- **OpenTelemetry 装饰器 `observability/otel/v2`**：独立子模块，`otel.Wrap(fsys, opts...)` 自动记录 Trace Span（`fs.<op>`）与低基数 Metrics（`fs.client.operation.duration`、`fs.client.operations`、`fs.client.bytes`，Metric 严禁带 `fs.path` 标签）；`Put`/`UploadPart` 不包装 `io.ReadSeeker`；`Get` 返回流用 `sync.Once` 保证 `Close` 幂等记账；`otel.Wrap(...).Close()` **转发关闭底层 `fsys`**（持有所有权，与 `fs.Sub` 相反）。
+
 ---
 
 ## 6. 存储驱动详解与配置参考
@@ -371,6 +381,24 @@ type Config struct {
   - 超 5 GiB 拷贝自动切换 `CopyPart` 分片拷贝。
 - **逃生舱**：`drv.Client() *cos.Client`。
 
+### 6.8 S3 兼容生态与云 NAS / CephFS 接入指南
+
+下列对象存储均原生兼容 AWS S3 V4 协议，直接使用 `github.com/goairix/fs/driver/s3/v2` 即可接入（配置自定义 `Endpoint` 后驱动已自动启用 `WhenRequired` 校验和与 `DeleteObjects` `Content-MD5` 兼容中间件）：
+
+| 后端 | `Endpoint` 示例 | `Region` | `UsePathStyle` | 说明 |
+| --- | --- | --- | :---: | --- |
+| **Ceph RGW** | `https://rgw.internal:7480` | `us-east-1`（按 RGW 配置） | `true` | 内网自建 Ceph 对象存储网关 |
+| **Cloudflare R2** | `https://<account_id>.r2.cloudflarestorage.com` | `auto` | `false` | 兼容 S3 V4，支持预签名 URL |
+| **Backblaze B2** | `https://s3.<region>.backblazeb2.com` | 如 `us-west-004` | `false` | 原生 S3 兼容 API |
+| **火山引擎 TOS（S3 兼容）** | `https://tos-s3-cn-beijing.volces.com` | `cn-beijing` | `false` | 需使用 S3 兼容域名 |
+| **七牛云 Kodo（S3 兼容）** | `https://s3-cn-east-1.qiniucs.com` | `cn-east-1` | `false` | 需使用七牛 S3 区域域名 |
+| **SeaweedFS / Garage / RustFS** | `http://127.0.0.1:8333` | `us-east-1` | `true` | 轻量 S3 兼容自建集群 |
+
+**云 NAS（阿里云 NAS / 腾讯云 CFS / AWS EFS）与 CephFS 最佳实践**：
+- 将 NAS / CephFS 通过 NFS 或 SMB 挂载为宿主机/容器 POSIX 目录后，直接使用 `github.com/goairix/fs/v2/driver/local` 即可；
+- 单节点或低并发多节点可将 `RootPath` 与 `TempDir` 均指向同一共享 NAS 挂载点（同一文件系统内 `rename` 保持原子性）；
+- 高并发多 Pod 共享 NAS 进行分片上传时，建议由业务侧基于 Redis 或数据库实现 `local.MultipartStorage` 接口并通过 `local.Config.MultipartStorage` 注入。
+
 ---
 
 ## 7. 测试体系、CI 与发布流程
@@ -414,7 +442,7 @@ type Config struct {
   - `drivers` 任务：拉起真实 MinIO 容器，运行全部 5 个云驱动模块的单测、`TestS3MinIOIntegration`、`TestMinIOIntegration` 及 `examples` 构建；
   - `release-workflow` 任务：运行发布脚本单测（`.github/scripts/release_test.sh`）与 `actionlint`。
 - **自动发布（`.github/workflows/release.yml`）**：
-  - 仅监听 v2 标签（`v2.*` 与 `driver/*/v2.*`），自动校验 tag 与对应模块代码、生成变更日志并创建 GitHub Release（`-alpha`/`-beta`/`-rc` 自动标记为 Pre-release）。
+  - 仅监听 v2 标签（`v2.*`、`driver/*/v2.*`、`observability/*/v2.*`），自动校验 tag 与对应模块代码、生成变更日志并创建 GitHub Release（`-alpha`/`-beta`/`-rc` 自动标记为 Pre-release）。
   - 注意：GitHub Actions 对单次 `git push` 超过 3 个 tag 会跳过工作流触发，批量发布驱动 tag 时需分批推送（每批 ≤ 3 个）。
 
 ---

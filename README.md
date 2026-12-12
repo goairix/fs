@@ -18,7 +18,8 @@
 - **云存储驱动按需独立引入**：AWS S3 / S3 兼容、MinIO、阿里云 OSS（官方 SDK v2 + V4 签名）、华为云 OBS、腾讯云 COS 均为独立 Go 子模块，互不污染依赖树。
 - **小核心 + 可选能力接口**：`fs.FS` 保持精简并在 v2 内冻结，高级能力通过 `fs.As*` 安全探测，杜绝半实现与静默空操作。
 - **跨驱动统一语义**：统一路径规范、`SubPath` 全链路透明隔离、标准哨兵错误、`ByteRange` 边界、分页游标、UTC 秒级 `ModTime` 与元数据约束。
-- **大文件与流式友好**：内置 `fs.Upload` 与 `fs.OpenWriter`，未知长度流自动单片精确 `Content-Length` 直传或并发分片上传；超大对象服务端拷贝自动切换分片拷贝；目录批量删拷全程流式低内存。
+- **大文件与流式友好**：内置 `fs.Upload`、`fs.Download` / `fs.DownloadToFile`（并发分片 + ETag 校验断点续传）、`fs.CopyBetween`（跨驱动流式迁移）、`fs.OpenWriter` 与 `fs.WithProgress`；超大对象服务端拷贝自动切换分片拷贝；目录批量删拷全程流式低内存。
+- **多租户与可观测性**：内置零连接开销的多租户视图 `fs.Sub(fsys, subPath)`；提供独立子模块 `observability/otel/v2` 一行接入 OpenTelemetry Tracing 与低基数 Metrics。
 - **安全本地沙箱**：`driver/local` 基于 Go `os.Root` 防止符号链接逃逸，原子写入文件，支持通过 `MultipartStorage` 接口自定义分片状态存储。
 
 ---
@@ -35,6 +36,7 @@
 | `github.com/goairix/fs/driver/alioss/v2` | 阿里云 OSS（V4 签名） | `alibabacloud-oss-go-sdk-v2` | `go get github.com/goairix/fs/driver/alioss/v2` |
 | `github.com/goairix/fs/driver/hwobs/v2` | 华为云 OBS | `huaweicloud-sdk-go-obs` | `go get github.com/goairix/fs/driver/hwobs/v2` |
 | `github.com/goairix/fs/driver/txcos/v2` | 腾讯云 COS | `cos-go-sdk-v5` | `go get github.com/goairix/fs/driver/txcos/v2` |
+| `github.com/goairix/fs/observability/otel/v2` | OpenTelemetry Tracing & Metrics 装饰器 | `go.opentelemetry.io/otel` | `go get github.com/goairix/fs/observability/otel/v2` |
 
 ---
 
@@ -104,12 +106,29 @@ func main() {
 ### 2. 流式大文件上传、写入器与 `io/fs` 适配
 
 ```go
-// 未知长度流：<= 1 片自动精确 Content-Length 单次 Put，> 1 片自动并发分片上传
+// 未知长度流：<= 1 片自动精确 Content-Length 单次 Put，> 1 片自动并发分片上传（支持分片进度回调）
 err := fs.Upload(ctx, drv, "archive/backup.tar.gz", unknownLenReader,
 	fs.WithPartSize(16<<20),
 	fs.WithUploadConcurrency(4),
 	fs.WithContentType("application/gzip"),
+	fs.WithProgress(func(transferred, total int64) {
+		fmt.Printf("uploaded %d / %d bytes\n", transferred, total)
+	}),
 )
+
+// 并发分片下载到本地文件（支持基于 ETag 校验的断点续传）
+_, err = fs.DownloadToFile(ctx, drv, "archive/backup.tar.gz", "./backup.tar.gz",
+	fs.WithPartSize(8<<20),
+	fs.WithDownloadConcurrency(4),
+	fs.WithResume(true),
+)
+
+// 跨驱动流式迁移（如 local -> s3，无需落地临时文件）
+err = fs.CopyBetween(ctx, localFS, "archive/backup.tar.gz", s3FS, "backups/backup.tar.gz")
+
+// 多租户子视图（复用底层连接池，Close() 仅关闭子视图不关闭底层）
+tenantFS, err := fs.Sub(drv, "tenants/acme")
+defer tenantFS.Close()
 
 // 将任意驱动适配为流式 io.WriteCloser
 w := fs.OpenWriter(ctx, drv, "exports/report.csv", fs.WithContentType("text/csv"))
@@ -118,7 +137,7 @@ if err := w.Close(); err != nil {
 	log.Fatal(err)
 }
 
-// 适配标准库 io/fs.FS（可直接用于 http.FS / template.ParseFS 等）
+// 适配标准库 io/fs.FS（实现 io.Seeker，可直接对接 http.FileServer 支持 HTTP 206 Range）
 stdFS := fs.ToIOFS(ctx, drv)
 raw, err := iofs.ReadFile(stdFS, "docs/hello.txt")
 ```
@@ -139,7 +158,7 @@ raw, err := iofs.ReadFile(stdFS, "docs/hello.txt")
 | `driver/hwobs/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `driver/txcos/v2` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 
-使用 `fs.AsMultipartUploader`、`fs.AsURLResolver`、`fs.AsURLSigner`、`fs.AsMetadataUpdater`、`fs.AsBatchDeleter`、`fs.AsNativeFileFS` 进行能力探测。
+使用 `fs.AsMultipartUploader`、`fs.AsURLResolver`、`fs.AsURLSigner`、`fs.AsMetadataUpdater`、`fs.AsBatchDeleter`、`fs.AsNativeFileFS` 进行能力探测（经 `fs.Sub`、`otel.Wrap` 等装饰器包装后必须使用 `fs.As*`，不要裸类型断言）。
 
 ---
 
