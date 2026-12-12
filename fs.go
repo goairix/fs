@@ -75,40 +75,105 @@ type NativeFileFS interface {
 	OpenFile(ctx context.Context, path string, flag int, perm iofs.FileMode) (File, error)
 }
 
-// AsMultipartUploader 探测驱动是否支持分片上传能力。
+// 可选能力委托探测接口。装饰器（如 fs.Sub、otel.Wrap 或业务自定义中间件）可仅直接实现 fs.FS，
+// 并按需实现下述 Provider 接口，由 fs.As* 自动穿透探测，避免组合类型爆炸。
+//
+// 实现约束：AsXxx() 内部只能作用于被包装的底层 FS，禁止对自身调用 fs.AsXxx(self)（否则会无限递归）。
+type (
+	MultipartUploaderProvider interface {
+		AsMultipartUploader() (MultipartUploader, bool)
+	}
+	URLResolverProvider     interface{ AsURLResolver() (URLResolver, bool) }
+	URLSignerProvider       interface{ AsURLSigner() (URLSigner, bool) }
+	MetadataUpdaterProvider interface {
+		AsMetadataUpdater() (MetadataUpdater, bool)
+	}
+	BatchDeleterProvider interface{ AsBatchDeleter() (BatchDeleter, bool) }
+	NativeFileFSProvider interface{ AsNativeFileFS() (NativeFileFS, bool) }
+)
+
+// AsMultipartUploader 探测驱动（或其装饰器）是否支持分片上传能力。
 func AsMultipartUploader(fsys FS) (MultipartUploader, bool) {
-	v, ok := fsys.(MultipartUploader)
-	return v, ok
+	if fsys == nil {
+		return nil, false
+	}
+	if v, ok := fsys.(MultipartUploader); ok {
+		return v, true
+	}
+	if p, ok := fsys.(MultipartUploaderProvider); ok {
+		return p.AsMultipartUploader()
+	}
+	return nil, false
 }
 
-// AsURLResolver 探测驱动是否支持 URL 解析能力。
+// AsURLResolver 探测驱动（或其装饰器）是否支持 URL 解析能力。
 func AsURLResolver(fsys FS) (URLResolver, bool) {
-	v, ok := fsys.(URLResolver)
-	return v, ok
+	if fsys == nil {
+		return nil, false
+	}
+	if v, ok := fsys.(URLResolver); ok {
+		return v, true
+	}
+	if p, ok := fsys.(URLResolverProvider); ok {
+		return p.AsURLResolver()
+	}
+	return nil, false
 }
 
-// AsURLSigner 探测驱动是否支持预签名 URL 能力。
+// AsURLSigner 探测驱动（或其装饰器）是否支持预签名 URL 能力。
 func AsURLSigner(fsys FS) (URLSigner, bool) {
-	v, ok := fsys.(URLSigner)
-	return v, ok
+	if fsys == nil {
+		return nil, false
+	}
+	if v, ok := fsys.(URLSigner); ok {
+		return v, true
+	}
+	if p, ok := fsys.(URLSignerProvider); ok {
+		return p.AsURLSigner()
+	}
+	return nil, false
 }
 
-// AsMetadataUpdater 探测驱动是否支持用户元数据更新能力。
+// AsMetadataUpdater 探测驱动（或其装饰器）是否支持用户元数据更新能力。
 func AsMetadataUpdater(fsys FS) (MetadataUpdater, bool) {
-	v, ok := fsys.(MetadataUpdater)
-	return v, ok
+	if fsys == nil {
+		return nil, false
+	}
+	if v, ok := fsys.(MetadataUpdater); ok {
+		return v, true
+	}
+	if p, ok := fsys.(MetadataUpdaterProvider); ok {
+		return p.AsMetadataUpdater()
+	}
+	return nil, false
 }
 
-// AsBatchDeleter 探测驱动是否支持批量删除能力。
+// AsBatchDeleter 探测驱动（或其装饰器）是否支持批量删除能力。
 func AsBatchDeleter(fsys FS) (BatchDeleter, bool) {
-	v, ok := fsys.(BatchDeleter)
-	return v, ok
+	if fsys == nil {
+		return nil, false
+	}
+	if v, ok := fsys.(BatchDeleter); ok {
+		return v, true
+	}
+	if p, ok := fsys.(BatchDeleterProvider); ok {
+		return p.AsBatchDeleter()
+	}
+	return nil, false
 }
 
-// AsNativeFileFS 探测驱动是否支持原生文件句柄能力。
+// AsNativeFileFS 探测驱动（或其装饰器）是否支持原生文件句柄能力。
 func AsNativeFileFS(fsys FS) (NativeFileFS, bool) {
-	v, ok := fsys.(NativeFileFS)
-	return v, ok
+	if fsys == nil {
+		return nil, false
+	}
+	if v, ok := fsys.(NativeFileFS); ok {
+		return v, true
+	}
+	if p, ok := fsys.(NativeFileFSProvider); ok {
+		return p.AsNativeFileFS()
+	}
+	return nil, false
 }
 
 // InferContentType 推断对象的 Content-Type：优先使用显式值，其次按扩展名推断，
