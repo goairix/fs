@@ -61,6 +61,8 @@ type storedObject struct {
 	modTime            time.Time
 	mode               iofs.FileMode
 	metadata           fs.Metadata
+	tags               fs.Tags
+	storageClass       fs.StorageClass
 }
 
 type storedMultipart struct {
@@ -70,6 +72,7 @@ type storedMultipart struct {
 	contentDisposition string
 	cacheControl       string
 	metadata           fs.Metadata
+	storageClass       fs.StorageClass
 	createTime         time.Time
 	parts              map[int]storedPart
 }
@@ -98,6 +101,8 @@ var (
 	_ fs.URLSigner         = (*memFS)(nil)
 	_ fs.MetadataUpdater   = (*memFS)(nil)
 	_ fs.BatchDeleter      = (*memFS)(nil)
+	_ fs.PostPolicySigner  = (*memFS)(nil)
+	_ fs.Tagger            = (*memFS)(nil)
 )
 
 // New 创建内存文件系统实例。
@@ -152,6 +157,17 @@ func cloneMetadata(src fs.Metadata) fs.Metadata {
 	return dst
 }
 
+func cloneTags(src fs.Tags) fs.Tags {
+	if len(src) == 0 {
+		return fs.Tags{}
+	}
+	dst := make(fs.Tags, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 func (m *memFS) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutOption) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -195,6 +211,7 @@ func (m *memFS) Put(ctx context.Context, p string, r io.Reader, opts ...fs.PutOp
 		modTime:            time.Now().UTC(),
 		mode:               mode,
 		metadata:           meta,
+		storageClass:       o.StorageClass,
 	}
 	return nil
 }
@@ -275,15 +292,16 @@ func (m *memFS) Stat(ctx context.Context, p string) (*fs.ObjectInfo, error) {
 	}
 	if obj, ok := m.objects[key]; ok {
 		return &fs.ObjectInfo{
-			Path:        logical,
-			Name:        path.Base(logical),
-			Size:        int64(len(obj.data)),
-			ModTime:     obj.modTime,
-			IsDir:       false,
-			ContentType: obj.contentType,
-			ETag:        obj.etag,
-			Mode:        obj.mode,
-			Metadata:    cloneMetadata(obj.metadata),
+			Path:         logical,
+			Name:         path.Base(logical),
+			Size:         int64(len(obj.data)),
+			ModTime:      obj.modTime,
+			IsDir:        false,
+			ContentType:  obj.contentType,
+			ETag:         obj.etag,
+			Mode:         obj.mode,
+			Metadata:     cloneMetadata(obj.metadata),
+			StorageClass: obj.storageClass,
 		}, nil
 	}
 	if m.hasDirLocked(key) {
@@ -408,6 +426,8 @@ func (m *memFS) Copy(ctx context.Context, src, dst string) error {
 		modTime:            time.Now().UTC(),
 		mode:               obj.mode,
 		metadata:           cloneMetadata(obj.metadata),
+		tags:               cloneTags(obj.tags),
+		storageClass:       obj.storageClass,
 	}
 	return nil
 }
@@ -623,6 +643,8 @@ func (m *memFS) CopyDir(ctx context.Context, src, dst string, opts ...fs.DirOpti
 				modTime:            time.Now().UTC(),
 				mode:               obj.mode,
 				metadata:           cloneMetadata(obj.metadata),
+				tags:               cloneTags(obj.tags),
+				storageClass:       obj.storageClass,
 			}
 		}
 	}
@@ -702,6 +724,7 @@ func (m *memFS) InitMultipart(ctx context.Context, p string, opts ...fs.Multipar
 		contentDisposition: o.ContentDisposition,
 		cacheControl:       o.CacheControl,
 		metadata:           meta,
+		storageClass:       o.StorageClass,
 		createTime:         time.Now().UTC(),
 		parts:              make(map[int]storedPart),
 	}
@@ -789,6 +812,7 @@ func (m *memFS) CompleteMultipart(ctx context.Context, p, uploadID string, parts
 		modTime:            time.Now().UTC(),
 		mode:               0644,
 		metadata:           cloneMetadata(mp.metadata),
+		storageClass:       mp.storageClass,
 	}
 	delete(m.multiparts, uploadID)
 	return nil
@@ -1028,5 +1052,154 @@ func (m *memFS) SetMetadata(ctx context.Context, p string, metadata fs.Metadata,
 	if o.CacheControl != "" {
 		obj.cacheControl = o.CacheControl
 	}
+	return nil
+}
+
+// --- PostPolicySigner ---
+
+func (m *memFS) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPolicyOption) (*fs.PostPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	o := fs.ApplyPostPolicyOptions(opts...)
+	meta, err := fs.ValidatePostPolicyOptions(o)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	key, err := m.scope.ToBackend(p)
+	if err != nil {
+		return nil, fs.WrapPathError("sign_post_policy", p, err)
+	}
+	logical, _ := m.scope.FromBackend(key)
+	if logical == "" {
+		return nil, fs.WrapPathError("sign_post_policy", p, fs.ErrInvalidPath)
+	}
+
+	m.mu.RLock()
+	err = m.checkOpen("sign_post_policy", p)
+	m.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+
+	base := m.baseURL
+	if o.CDNDomain != "" {
+		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
+		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
+		}
+		base = strings.TrimRight(o.CDNDomain, "/")
+	}
+
+	expiresAt := time.Now().UTC().Add(o.Expires)
+	fields := map[string]string{
+		"key":             key,
+		"policy":          "mem-post-policy",
+		"x-amz-signature": "mem-post",
+	}
+	if o.ContentType != "" {
+		fields["Content-Type"] = o.ContentType
+	}
+	for k, v := range meta {
+		fields["x-amz-meta-"+k] = v
+	}
+
+	return &fs.PostPolicy{
+		URL:       base,
+		Method:    "POST",
+		Fields:    fields,
+		ExpiresAt: expiresAt,
+	}, nil
+}
+
+// --- Tagger ---
+
+func (m *memFS) GetTags(ctx context.Context, p string) (fs.Tags, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key, err := m.scope.ToBackend(p)
+	if err != nil {
+		return nil, fs.WrapPathError("get_tags", p, err)
+	}
+	logical, _ := m.scope.FromBackend(key)
+	if logical == "" {
+		return nil, fs.WrapPathError("get_tags", p, fs.ErrIsDir)
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err = m.checkOpen("get_tags", p); err != nil {
+		return nil, err
+	}
+	obj, ok := m.objects[key]
+	if !ok {
+		if m.hasDirLocked(key) {
+			return nil, fs.WrapPathError("get_tags", p, fs.ErrIsDir)
+		}
+		return nil, fs.WrapPathError("get_tags", p, fs.ErrNotFound)
+	}
+	return cloneTags(obj.tags), nil
+}
+
+func (m *memFS) SetTags(ctx context.Context, p string, tags fs.Tags) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	validated, err := fs.ValidateTags(tags)
+	if err != nil {
+		return fs.WrapPathError("set_tags", p, err)
+	}
+	key, err := m.scope.ToBackend(p)
+	if err != nil {
+		return fs.WrapPathError("set_tags", p, err)
+	}
+	logical, _ := m.scope.FromBackend(key)
+	if logical == "" {
+		return fs.WrapPathError("set_tags", p, fs.ErrIsDir)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err = m.checkOpen("set_tags", p); err != nil {
+		return err
+	}
+	obj, ok := m.objects[key]
+	if !ok {
+		if m.hasDirLocked(key) {
+			return fs.WrapPathError("set_tags", p, fs.ErrIsDir)
+		}
+		return fs.WrapPathError("set_tags", p, fs.ErrNotFound)
+	}
+	obj.tags = validated
+	return nil
+}
+
+func (m *memFS) DeleteTags(ctx context.Context, p string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key, err := m.scope.ToBackend(p)
+	if err != nil {
+		return fs.WrapPathError("delete_tags", p, err)
+	}
+	logical, _ := m.scope.FromBackend(key)
+	if logical == "" {
+		return fs.WrapPathError("delete_tags", p, fs.ErrIsDir)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err = m.checkOpen("delete_tags", p); err != nil {
+		return err
+	}
+	obj, ok := m.objects[key]
+	if !ok {
+		if m.hasDirLocked(key) {
+			return fs.WrapPathError("delete_tags", p, fs.ErrIsDir)
+		}
+		return fs.WrapPathError("delete_tags", p, fs.ErrNotFound)
+	}
+	obj.tags = nil
 	return nil
 }

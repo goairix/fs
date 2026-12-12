@@ -15,6 +15,67 @@ const (
 	PublicRead                   // 公共读
 )
 
+// StorageClass 对象存储类型。
+// 除内置标准枚举外，也允许直接传入厂商原生存储类型字符串（驱动将原样透传）。
+type StorageClass string
+
+const (
+	StorageStandard         StorageClass = "STANDARD"
+	StorageInfrequentAccess StorageClass = "IA"
+	StorageArchive          StorageClass = "ARCHIVE"
+	StorageColdArchive      StorageClass = "COLD_ARCHIVE"
+)
+
+// Tags 对象标签键值集合（区分大小写，单对象最多 10 对）。
+type Tags map[string]string
+
+const (
+	maxTagCount  = 10
+	maxTagKeyLen = 128
+	maxTagValLen = 256
+)
+
+// ValidateTags 校验对象标签：最多 10 对，key 非空且不超过 128 字节，value 不超过 256 字节，
+// 均不允许控制字符（< 0x20 或 0x7F）。输入为空时返回 (nil, nil)。
+func ValidateTags(tags Tags) (Tags, error) {
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	if len(tags) > maxTagCount {
+		return nil, fmt.Errorf("too many tags (%d > %d): %w", len(tags), maxTagCount, ErrInvalidArgument)
+	}
+	out := make(Tags, len(tags))
+	for k, v := range tags {
+		if k == "" || len(k) > maxTagKeyLen {
+			return nil, fmt.Errorf("invalid tag key %q: %w", k, ErrInvalidArgument)
+		}
+		for i := 0; i < len(k); i++ {
+			if k[i] < 0x20 || k[i] == 0x7F {
+				return nil, fmt.Errorf("invalid control character in tag key %q: %w", k, ErrInvalidArgument)
+			}
+		}
+		if len(v) > maxTagValLen {
+			return nil, fmt.Errorf("tag value too long for key %q: %w", k, ErrInvalidArgument)
+		}
+		for i := 0; i < len(v); i++ {
+			if v[i] < 0x20 || v[i] == 0x7F {
+				return nil, fmt.Errorf("invalid control character in tag value for key %q: %w", k, ErrInvalidArgument)
+			}
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+// PostPolicy 描述客户端 multipart/form-data 表单直传所需的地址与表单字段。
+// 客户端发送表单时应将 Fields 中全部键值对置于文件字段（通常名为 "file"）之前。
+type PostPolicy struct {
+	URL       string            `json:"url"`
+	Method    string            `json:"method"`
+	Fields    map[string]string `json:"fields"`
+	ExpiresAt time.Time         `json:"expires_at"`
+}
+
 // Metadata 用户自定义对象元数据（key 统一小写，value 仅允许可打印 ASCII）。
 type Metadata map[string]string
 
@@ -55,15 +116,16 @@ type ByteRange struct {
 
 // ObjectInfo 描述文件或目录的统一元信息。
 type ObjectInfo struct {
-	Path        string        // 逻辑路径（不含 SubPath，无首尾斜杠）
-	Name        string        // 基础名（path.Base(Path)）
-	Size        int64         // 文件字节数（目录为 0）
-	ModTime     time.Time     // 最后修改时间（目录可为零值）
-	IsDir       bool          // 是否为目录
-	ContentType string        // MIME 类型（仅 Stat 保证填充）
-	ETag        string        // 实体标签（去除首尾双引号）
-	Mode        iofs.FileMode // 文件权限（对象存储文件默认 0644，目录默认 ModeDir|0755）
-	Metadata    Metadata      // 用户自定义元数据（仅 Stat 保证填充）
+	Path         string        // 逻辑路径（不含 SubPath，无首尾斜杠）
+	Name         string        // 基础名（path.Base(Path)）
+	Size         int64         // 文件字节数（目录为 0）
+	ModTime      time.Time     // 最后修改时间（目录可为零值）
+	IsDir        bool          // 是否为目录
+	ContentType  string        // MIME 类型（仅 Stat 保证填充）
+	ETag         string        // 实体标签（去除首尾双引号）
+	Mode         iofs.FileMode // 文件权限（对象存储文件默认 0644，目录默认 ModeDir|0755）
+	Metadata     Metadata      // 用户自定义元数据（仅 Stat 保证填充）
+	StorageClass StorageClass  // 存储类型（仅部分对象存储驱动 Stat/List 填充）
 }
 
 // ListResult 表示一次分页目录列表的结果。

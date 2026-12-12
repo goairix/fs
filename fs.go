@@ -75,6 +75,18 @@ type NativeFileFS interface {
 	OpenFile(ctx context.Context, path string, flag int, perm iofs.FileMode) (File, error)
 }
 
+// PostPolicySigner 生成浏览器/客户端表单直传所需的 POST Policy 与签名字段。
+type PostPolicySigner interface {
+	SignPostPolicy(ctx context.Context, path string, opts ...PostPolicyOption) (*PostPolicy, error)
+}
+
+// Tagger 对象标签读写与删除能力接口。
+type Tagger interface {
+	GetTags(ctx context.Context, path string) (Tags, error)
+	SetTags(ctx context.Context, path string, tags Tags) error
+	DeleteTags(ctx context.Context, path string) error
+}
+
 // 可选能力委托探测接口。装饰器（如 fs.Sub、otel.Wrap 或业务自定义中间件）可仅直接实现 fs.FS，
 // 并按需实现下述 Provider 接口，由 fs.As* 自动穿透探测，避免组合类型爆炸。
 //
@@ -88,8 +100,12 @@ type (
 	MetadataUpdaterProvider interface {
 		AsMetadataUpdater() (MetadataUpdater, bool)
 	}
-	BatchDeleterProvider interface{ AsBatchDeleter() (BatchDeleter, bool) }
-	NativeFileFSProvider interface{ AsNativeFileFS() (NativeFileFS, bool) }
+	BatchDeleterProvider     interface{ AsBatchDeleter() (BatchDeleter, bool) }
+	NativeFileFSProvider     interface{ AsNativeFileFS() (NativeFileFS, bool) }
+	PostPolicySignerProvider interface {
+		AsPostPolicySigner() (PostPolicySigner, bool)
+	}
+	TaggerProvider interface{ AsTagger() (Tagger, bool) }
 )
 
 // AsMultipartUploader 探测驱动（或其装饰器）是否支持分片上传能力。
@@ -172,6 +188,34 @@ func AsNativeFileFS(fsys FS) (NativeFileFS, bool) {
 	}
 	if p, ok := fsys.(NativeFileFSProvider); ok {
 		return p.AsNativeFileFS()
+	}
+	return nil, false
+}
+
+// AsPostPolicySigner 探测驱动（或其装饰器）是否支持客户端表单直传策略签名能力。
+func AsPostPolicySigner(fsys FS) (PostPolicySigner, bool) {
+	if fsys == nil {
+		return nil, false
+	}
+	if v, ok := fsys.(PostPolicySigner); ok {
+		return v, true
+	}
+	if p, ok := fsys.(PostPolicySignerProvider); ok {
+		return p.AsPostPolicySigner()
+	}
+	return nil, false
+}
+
+// AsTagger 探测驱动（或其装饰器）是否支持对象标签读写能力。
+func AsTagger(fsys FS) (Tagger, bool) {
+	if fsys == nil {
+		return nil, false
+	}
+	if v, ok := fsys.(Tagger); ok {
+		return v, true
+	}
+	if p, ok := fsys.(TaggerProvider); ok {
+		return p.AsTagger()
 	}
 	return nil, false
 }

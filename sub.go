@@ -46,6 +46,8 @@ var (
 	_ MetadataUpdaterProvider   = (*subFS)(nil)
 	_ BatchDeleterProvider      = (*subFS)(nil)
 	_ NativeFileFSProvider      = (*subFS)(nil)
+	_ PostPolicySignerProvider  = (*subFS)(nil)
+	_ TaggerProvider            = (*subFS)(nil)
 )
 
 func (s *subFS) checkOpen(op, p string) error {
@@ -390,6 +392,22 @@ func (s *subFS) AsNativeFileFS() (NativeFileFS, bool) {
 	return &subNativeFileFS{sub: s, inner: n}, true
 }
 
+func (s *subFS) AsPostPolicySigner() (PostPolicySigner, bool) {
+	p, ok := AsPostPolicySigner(s.parent)
+	if !ok {
+		return nil, false
+	}
+	return &subPostPolicySigner{sub: s, inner: p}, true
+}
+
+func (s *subFS) AsTagger() (Tagger, bool) {
+	t, ok := AsTagger(s.parent)
+	if !ok {
+		return nil, false
+	}
+	return &subTagger{sub: s, inner: t}, true
+}
+
 // --- Scoped 能力适配器 ---
 
 type subMultipartUploader struct {
@@ -665,4 +683,72 @@ func (n *subNativeFileFS) OpenFile(ctx context.Context, p string, flag int, perm
 	}
 	f, err := n.inner.OpenFile(ctx, key, flag, perm)
 	return f, n.sub.rewriteErr(err)
+}
+
+type subPostPolicySigner struct {
+	sub   *subFS
+	inner PostPolicySigner
+}
+
+func (p *subPostPolicySigner) SignPostPolicy(ctx context.Context, objPath string, opts ...PostPolicyOption) (*PostPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := p.sub.checkOpen("sign_post_policy", objPath); err != nil {
+		return nil, err
+	}
+	key, err := p.sub.mapRequiredPath("sign_post_policy", objPath)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := p.inner.SignPostPolicy(ctx, key, opts...)
+	return policy, p.sub.rewriteErr(err)
+}
+
+type subTagger struct {
+	sub   *subFS
+	inner Tagger
+}
+
+func (t *subTagger) GetTags(ctx context.Context, p string) (Tags, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := t.sub.checkOpen("get_tags", p); err != nil {
+		return nil, err
+	}
+	key, err := t.sub.mapRequiredPath("get_tags", p)
+	if err != nil {
+		return nil, err
+	}
+	tags, err := t.inner.GetTags(ctx, key)
+	return tags, t.sub.rewriteErr(err)
+}
+
+func (t *subTagger) SetTags(ctx context.Context, p string, tags Tags) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := t.sub.checkOpen("set_tags", p); err != nil {
+		return err
+	}
+	key, err := t.sub.mapRequiredPath("set_tags", p)
+	if err != nil {
+		return err
+	}
+	return t.sub.rewriteErr(t.inner.SetTags(ctx, key, tags))
+}
+
+func (t *subTagger) DeleteTags(ctx context.Context, p string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := t.sub.checkOpen("delete_tags", p); err != nil {
+		return err
+	}
+	key, err := t.sub.mapRequiredPath("delete_tags", p)
+	if err != nil {
+		return err
+	}
+	return t.sub.rewriteErr(t.inner.DeleteTags(ctx, key))
 }

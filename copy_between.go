@@ -91,6 +91,9 @@ func CopyBetween(ctx context.Context, srcFS FS, srcPath string, dstFS FS, dstPat
 	if o.Progress != nil {
 		upOpts = append(upOpts, WithProgress(o.Progress))
 	}
+	if o.StorageClass != "" {
+		upOpts = append(upOpts, WithStorageClass(o.StorageClass))
+	}
 	if o.PreserveMetadata {
 		if info.ContentType != "" {
 			upOpts = append(upOpts, WithContentType(info.ContentType))

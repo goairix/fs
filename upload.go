@@ -60,6 +60,9 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 		if o.FileMode != 0 {
 			po = append(po, WithFileMode(o.FileMode))
 		}
+		if o.StorageClass != "" {
+			po = append(po, WithStorageClass(o.StorageClass))
+		}
 		if length >= 0 {
 			po = append(po, WithContentLength(length))
 		}
@@ -156,6 +159,9 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 	}
 	if o.Metadata != nil {
 		initOpts = append(initOpts, WithMetadata(o.Metadata))
+	}
+	if o.StorageClass != "" {
+		initOpts = append(initOpts, WithStorageClass(o.StorageClass))
 	}
 
 	uploadID, err := uploader.InitMultipart(ctx, p, initOpts...)

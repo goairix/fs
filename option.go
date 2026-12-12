@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"fmt"
 	iofs "io/fs"
 	"time"
 )
@@ -25,6 +26,7 @@ type PutOptions struct {
 	Metadata           Metadata
 	ContentLength      int64 // < 0 表示未指定
 	FileMode           iofs.FileMode
+	StorageClass       StorageClass
 }
 
 // GetOptions 读取操作解析后的选项。
@@ -58,6 +60,7 @@ type MultipartInitOptions struct {
 	ContentDisposition string
 	CacheControl       string
 	Metadata           Metadata
+	StorageClass       StorageClass
 }
 
 // MultipartListOptions 未完成分片列表解析后的选项。
@@ -95,6 +98,18 @@ type DownloadOptions struct {
 	Progress    ProgressFunc
 }
 
+// PostPolicyOptions 客户端表单直传策略签名解析后的选项。
+type PostPolicyOptions struct {
+	Expires           time.Duration
+	ContentLengthMin  int64
+	ContentLengthMax  int64
+	HasContentLength  bool
+	ContentType       string
+	ContentTypePrefix string
+	Metadata          Metadata
+	CDNDomain         string
+}
+
 // 操作级 Option 接口。
 type (
 	PutOption           interface{ applyPut(*PutOptions) }
@@ -108,6 +123,7 @@ type (
 	UploadOption        interface{ applyUpload(*UploadOptions) }
 	CopyBetweenOption   interface{ applyCopyBetween(*CopyBetweenOptions) }
 	DownloadOption      interface{ applyDownload(*DownloadOptions) }
+	PostPolicyOption    interface{ applyPostPolicy(*PostPolicyOptions) }
 )
 
 // ContentTypeOption 设置对象的 Content-Type。
@@ -117,9 +133,10 @@ func (o ContentTypeOption) applyPut(opts *PutOptions) { opts.ContentType = strin
 func (o ContentTypeOption) applyMultipartInit(opts *MultipartInitOptions) {
 	opts.ContentType = string(o)
 }
-func (o ContentTypeOption) applyMetadata(opts *MetadataOptions) { opts.ContentType = string(o) }
-func (o ContentTypeOption) applyURL(opts *URLOptions)           { opts.ContentType = string(o) }
-func (o ContentTypeOption) applyUpload(opts *UploadOptions)     { opts.ContentType = string(o) }
+func (o ContentTypeOption) applyMetadata(opts *MetadataOptions)     { opts.ContentType = string(o) }
+func (o ContentTypeOption) applyURL(opts *URLOptions)               { opts.ContentType = string(o) }
+func (o ContentTypeOption) applyUpload(opts *UploadOptions)         { opts.ContentType = string(o) }
+func (o ContentTypeOption) applyPostPolicy(opts *PostPolicyOptions) { opts.ContentType = string(o) }
 
 // WithContentType 设置对象 Content-Type。
 func WithContentType(v string) ContentTypeOption { return ContentTypeOption(v) }
@@ -161,6 +178,7 @@ type MetadataOptionValue struct{ m Metadata }
 func (o MetadataOptionValue) applyPut(opts *PutOptions)                     { opts.Metadata = o.m }
 func (o MetadataOptionValue) applyMultipartInit(opts *MultipartInitOptions) { opts.Metadata = o.m }
 func (o MetadataOptionValue) applyUpload(opts *UploadOptions)               { opts.Metadata = o.m }
+func (o MetadataOptionValue) applyPostPolicy(opts *PostPolicyOptions)       { opts.Metadata = o.m }
 
 // WithMetadata 设置用户自定义元数据。
 func WithMetadata(m Metadata) MetadataOptionValue { return MetadataOptionValue{m: m} }
@@ -232,6 +250,9 @@ func WithConcurrency(n int) ConcurrencyOption { return ConcurrencyOption(n) }
 type ExpiresOption time.Duration
 
 func (o ExpiresOption) applyURL(opts *URLOptions) { opts.Expires = time.Duration(o) }
+func (o ExpiresOption) applyPostPolicy(opts *PostPolicyOptions) {
+	opts.Expires = time.Duration(o)
+}
 
 // WithExpires 指定预签名 URL 有效期（默认 15 分钟，上限 7 天）。
 func WithExpires(d time.Duration) ExpiresOption { return ExpiresOption(d) }
@@ -239,7 +260,8 @@ func WithExpires(d time.Duration) ExpiresOption { return ExpiresOption(d) }
 // CDNDomainOption 指定 CDN 域名。
 type CDNDomainOption string
 
-func (o CDNDomainOption) applyURL(opts *URLOptions) { opts.CDNDomain = string(o) }
+func (o CDNDomainOption) applyURL(opts *URLOptions)               { opts.CDNDomain = string(o) }
+func (o CDNDomainOption) applyPostPolicy(opts *PostPolicyOptions) { opts.CDNDomain = string(o) }
 
 // WithCDNDomain 指定替换的 CDN 域名（含协议，如 https://cdn.example.com）。
 func WithCDNDomain(domain string) CDNDomainOption { return CDNDomainOption(domain) }
@@ -318,6 +340,50 @@ func (o ResumeOption) applyDownload(opts *DownloadOptions) { opts.Resume = bool(
 
 // WithResume 指定 DownloadToFile 是否启用基于 ETag/Size 校验的断点续传（默认 false）。
 func WithResume(enable bool) ResumeOption { return ResumeOption(enable) }
+
+// StorageClassOption 指定对象存储类型。
+type StorageClassOption StorageClass
+
+func (o StorageClassOption) applyPut(opts *PutOptions) { opts.StorageClass = StorageClass(o) }
+func (o StorageClassOption) applyMultipartInit(opts *MultipartInitOptions) {
+	opts.StorageClass = StorageClass(o)
+}
+func (o StorageClassOption) applyUpload(opts *UploadOptions) { opts.StorageClass = StorageClass(o) }
+func (o StorageClassOption) applyCopyBetween(opts *CopyBetweenOptions) {
+	opts.StorageClass = StorageClass(o)
+}
+
+// WithStorageClass 指定对象存储类型（可使用 StorageStandard 等枚举或厂商原生字符串）。
+func WithStorageClass(sc StorageClass) StorageClassOption { return StorageClassOption(sc) }
+
+// ContentLengthRangeOption 限制表单直传允许的文件字节数区间 [min, max]。
+type ContentLengthRangeOption struct {
+	min int64
+	max int64
+}
+
+func (o ContentLengthRangeOption) applyPostPolicy(opts *PostPolicyOptions) {
+	opts.ContentLengthMin = o.min
+	opts.ContentLengthMax = o.max
+	opts.HasContentLength = true
+}
+
+// WithContentLengthRange 限制客户端表单直传文件大小范围 [min, max]。
+func WithContentLengthRange(minBytes, maxBytes int64) ContentLengthRangeOption {
+	return ContentLengthRangeOption{min: minBytes, max: maxBytes}
+}
+
+// ContentTypePrefixOption 限制表单直传允许的 Content-Type 前缀（如 "image/"）。
+type ContentTypePrefixOption string
+
+func (o ContentTypePrefixOption) applyPostPolicy(opts *PostPolicyOptions) {
+	opts.ContentTypePrefix = string(o)
+}
+
+// WithContentTypePrefix 限制客户端表单直传 Content-Type 前缀（与 WithContentType 互斥）。
+func WithContentTypePrefix(prefix string) ContentTypePrefixOption {
+	return ContentTypePrefixOption(prefix)
+}
 
 // ApplyPutOptions 解析 PutOption 列表。
 func ApplyPutOptions(opts ...PutOption) PutOptions {
@@ -485,4 +551,31 @@ func ApplyDownloadOptions(opts ...DownloadOption) DownloadOptions {
 		res.Concurrency = DefaultConcurrency
 	}
 	return res
+}
+
+// ApplyPostPolicyOptions 解析 PostPolicyOption 列表。
+func ApplyPostPolicyOptions(opts ...PostPolicyOption) PostPolicyOptions {
+	res := PostPolicyOptions{Expires: DefaultSignExpires}
+	for _, opt := range opts {
+		if opt != nil {
+			opt.applyPostPolicy(&res)
+		}
+	}
+	if res.Expires <= 0 {
+		res.Expires = DefaultSignExpires
+	} else if res.Expires > MaxSignExpires {
+		res.Expires = MaxSignExpires
+	}
+	return res
+}
+
+// ValidatePostPolicyOptions 校验 PostPolicyOptions 合法性并规范化 Metadata。
+func ValidatePostPolicyOptions(o PostPolicyOptions) (Metadata, error) {
+	if o.HasContentLength && (o.ContentLengthMin < 0 || o.ContentLengthMax < 0 || o.ContentLengthMin > o.ContentLengthMax) {
+		return nil, fmt.Errorf("invalid content length range [%d, %d]: %w", o.ContentLengthMin, o.ContentLengthMax, ErrInvalidArgument)
+	}
+	if o.ContentType != "" && o.ContentTypePrefix != "" {
+		return nil, fmt.Errorf("WithContentType and WithContentTypePrefix are mutually exclusive: %w", ErrInvalidArgument)
+	}
+	return ValidateMetadata(o.Metadata)
 }

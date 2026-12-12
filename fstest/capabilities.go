@@ -98,6 +98,95 @@ func runCapabilities(t *testing.T, fsys fs.FS) {
 			}
 		})
 	}
+
+	if tagger, ok := fs.AsTagger(fsys); ok {
+		t.Run("Tagger", func(t *testing.T) {
+			if err := tagger.SetTags(ctx, "cap/sample.txt", fs.Tags{"env": "test", "team": "core"}); err != nil {
+				t.Fatalf("SetTags: %v", err)
+			}
+			got, err := tagger.GetTags(ctx, "cap/sample.txt")
+			if err != nil {
+				t.Fatalf("GetTags: %v", err)
+			}
+			if got["env"] != "test" || got["team"] != "core" || len(got) != 2 {
+				t.Fatalf("GetTags = %+v, want env=test team=core", got)
+			}
+			if err = tagger.SetTags(ctx, "cap/sample.txt", fs.Tags{"env": "prod"}); err != nil {
+				t.Fatalf("SetTags replace: %v", err)
+			}
+			got, err = tagger.GetTags(ctx, "cap/sample.txt")
+			if err != nil {
+				t.Fatalf("GetTags after replace: %v", err)
+			}
+			if got["env"] != "prod" || len(got) != 1 {
+				t.Fatalf("GetTags after replace = %+v, want only env=prod", got)
+			}
+			if err = tagger.DeleteTags(ctx, "cap/sample.txt"); err != nil {
+				t.Fatalf("DeleteTags: %v", err)
+			}
+			got, err = tagger.GetTags(ctx, "cap/sample.txt")
+			if err != nil {
+				t.Fatalf("GetTags after delete: %v", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("GetTags after delete = %+v, want empty", got)
+			}
+			if err = tagger.SetTags(ctx, "cap/sample.txt", fs.Tags{"": "bad"}); !errors.Is(err, fs.ErrInvalidArgument) {
+				t.Fatalf("SetTags(empty key) err = %v, want ErrInvalidArgument", err)
+			}
+			if _, err = tagger.GetTags(ctx, "cap/nonexistent.txt"); !errors.Is(err, fs.ErrNotFound) {
+				t.Fatalf("GetTags(missing) err = %v, want ErrNotFound", err)
+			}
+		})
+	}
+
+	if postSigner, ok := fs.AsPostPolicySigner(fsys); ok {
+		t.Run("PostPolicySigner", func(t *testing.T) {
+			policy, err := postSigner.SignPostPolicy(ctx, "cap/post-upload.txt",
+				fs.WithExpires(5*time.Minute),
+				fs.WithContentLengthRange(1, 1024),
+				fs.WithContentType("text/plain"),
+				fs.WithMetadata(fs.Metadata{"Author": "tester"}),
+			)
+			if err != nil {
+				t.Fatalf("SignPostPolicy: %v", err)
+			}
+			if policy == nil || policy.URL == "" || policy.Method != "POST" || len(policy.Fields) == 0 {
+				t.Fatalf("unexpected PostPolicy: %+v", policy)
+			}
+			if !strings.HasSuffix(policy.Fields["key"], "cap/post-upload.txt") {
+				t.Fatalf("policy.Fields[key] = %q, want suffix cap/post-upload.txt", policy.Fields["key"])
+			}
+			if policy.ExpiresAt.IsZero() {
+				t.Fatalf("policy.ExpiresAt is zero")
+			}
+
+			prefixPolicy, err := postSigner.SignPostPolicy(ctx, "cap/post-img.png",
+				fs.WithContentTypePrefix("image/"),
+			)
+			if err != nil {
+				t.Fatalf("SignPostPolicy(prefix): %v", err)
+			}
+			if prefixPolicy.Fields["Content-Type"] != "" {
+				t.Fatalf("Content-Type should not be prefilled for prefix policy, got %q", prefixPolicy.Fields["Content-Type"])
+			}
+
+			if _, err = postSigner.SignPostPolicy(ctx, "cap/bad.txt",
+				fs.WithContentType("text/plain"),
+				fs.WithContentTypePrefix("text/"),
+			); !errors.Is(err, fs.ErrInvalidArgument) {
+				t.Fatalf("SignPostPolicy(mutually exclusive) err = %v, want ErrInvalidArgument", err)
+			}
+			if _, err = postSigner.SignPostPolicy(ctx, "cap/bad.txt",
+				fs.WithContentLengthRange(100, 10),
+			); !errors.Is(err, fs.ErrInvalidArgument) {
+				t.Fatalf("SignPostPolicy(invalid range) err = %v, want ErrInvalidArgument", err)
+			}
+			if _, err = postSigner.SignPostPolicy(ctx, ""); !errors.Is(err, fs.ErrInvalidPath) {
+				t.Fatalf("SignPostPolicy(empty path) err = %v, want ErrInvalidPath", err)
+			}
+		})
+	}
 }
 
 func runSubPathIsolation(t *testing.T, fsys fs.FS, cfg config) {
