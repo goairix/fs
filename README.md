@@ -8,7 +8,7 @@
 
 面向 **Go 1.25+** 的统一文件系统与对象存储抽象库——一套正交接口，透明对接本地磁盘、内存文件系统与主流云对象存储。
 
-[详细项目与架构文档](docs/ARCHITECTURE.md) · [v0 → v2 迁移指南](docs/MIGRATION_V2.md) · [可运行示例](examples/) · [更新日志 / Releases](https://github.com/goairix/fs/releases)
+[能力全景与应用场景指南](docs/GUIDE.md) · [架构与技术文档](docs/ARCHITECTURE.md) · [v0 → v2 迁移指南](docs/MIGRATION_V2.md) · [可运行示例](examples/) · [更新日志 / Releases](https://github.com/goairix/fs/releases)
 
 ---
 
@@ -21,6 +21,27 @@
 - **大文件、加密与流式友好**：内置 `fs.Upload`、`fs.Download` / `fs.DownloadToFile`（并发分片 + ETag 校验断点续传）、`fs.CopyBetween`（跨驱动流式迁移）、`fs.OpenWriter`、`fs.WithProgress` 与 `cryptofs`（纯标准库分块 AES-256-GCM 透明加密，支持随机读与密钥轮换）；超大对象服务端拷贝自动切换分片拷贝；目录批量删拷全程流式低内存。
 - **多租户与可观测性**：内置零连接开销的多租户视图 `fs.Sub(fsys, subPath)`；提供独立子模块 `observability/otel/v2` 一行接入 OpenTelemetry Tracing 与低基数 Metrics。
 - **安全本地沙箱**：`driver/local` 基于 Go `os.Root` 防止符号链接逃逸，原子写入文件，支持通过 `MultipartStorage` 接口自定义分片状态存储。
+
+---
+
+## 常见业务场景速查
+
+不确定某个需求该用哪个接口？下表按业务场景反向定位（完整选型对比与 12 个可复制实战案例见 **[docs/GUIDE.md](docs/GUIDE.md)**）：
+
+| 业务场景 | 推荐能力 / API | 说明 |
+| --- | --- | --- |
+| 日常文件读写、目录管理、跨云无缝切换 | `fs.FS`（13 个核心方法） | 一套代码自由切换本地磁盘 / MinIO / S3 / OSS / OBS / COS |
+| 上传大文件或未知长度流（HTTP Body、导出 CSV/ZIP） | `fs.Upload` / `fs.OpenWriter` + `fs.WithProgress` | 自动单次 Put 或并发分片，失败自动清理孤儿分片，内存有界 |
+| 下载大文件到本地，支持断网续传 | `fs.Download` / `fs.DownloadToFile(WithResume)` | 并发分片拉取、32 KiB 固定缓冲、ETag 复核防拼花 |
+| 浏览器 / 小程序表单直传云存储（不占后端带宽） | `fs.AsPostPolicySigner` | 云端强校验文件大小上限、MIME 前缀（如 `image/`）与元数据 |
+| 私有文件临时下载链接 / App PUT 直传 / CDN 域名 | `fs.AsURLSigner` + `fs.WithCDNDomain` | 生成有时效的 `GET`/`PUT` 预签名链接，可指定下载文件名 |
+| SaaS 多租户存储路径隔离 | `fs.Sub(fsys, "tenants/"+id)` | 零连接开销复用连接池，防止 `..` 越权，错误不泄漏前缀 |
+| 敏感文件防云端明文泄露 + 无停机密钥轮换 | `github.com/goairix/fs/v2/cryptofs` | 纯标准库分块 AES-256-GCM，`KeyRing` 轮换，支持随机读与 HTTP 206 |
+| 冷热分层降本与对象生命周期自动清理 | `fs.WithStorageClass` + `fs.AsTagger` | 跨云统一存储类型枚举 + 业务标签（配合云厂商生命周期/账单） |
+| 本地 ↔ 云 / A 云 ↔ B 云平滑数据迁移 | `fs.CopyBetween` | 边读边传零临时文件、内置长度校验防截断、支持不覆盖模式 |
+| 音视频 / PDF 经后端鉴权后支持 HTTP 206 拖动播放 | `fs.ToIOFS` + `http.FileServer` | 实现 `io.Seeker` 按需触发 `WithRange`，加密对象同样支持 206 |
+| 生产接入 Trace 追踪与 Prometheus 指标 | `github.com/goairix/fs/observability/otel/v2` | 低基数 Metrics（严禁高基数 path）、支持 Span 路径脱敏 |
+| 业务代码零依赖秒级单元测试 | `github.com/goairix/fs/v2/memfs` | 并发安全纯内存参考实现，支持全部对象存储能力接口 |
 
 ---
 
@@ -182,7 +203,8 @@ if tg, ok := fs.AsTagger(drv); ok {
 
 ## 文档导航
 
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：完整的项目与架构文档，涵盖多模块设计、接口与能力模型、跨驱动统一语义契约、流式上传与并发机制、各云驱动配置与差异说明、测试/发布体系以及自定义驱动开发指南。
+- **[docs/GUIDE.md](docs/GUIDE.md)**（推荐首读）：能力全景与应用场景实战指南——按“我要做什么”反向查找能力、易混 API 选型对比（`Upload` vs `OpenWriter`、`SignPutURL` vs `SignPostPolicy`、`Metadata` vs `Tags`、装饰器叠加顺序等）、12 个真实业务场景代码模板与常见问题 FAQ。
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：架构与技术参考文档——多模块治理、接口与能力委托协议、跨驱动统一语义契约、各云驱动实现差异与 S3 兼容生态（Ceph / R2 / B2 / TOS / Kodo / 云 NAS）接入配置、CI/发布流程与自定义驱动开发指南。
 - **[docs/MIGRATION_V2.md](docs/MIGRATION_V2.md)**：从 `v0.x` 升级至 `v2` 的破坏性变更与迁移对照表。
 - **[examples/](examples/)**：6 种存储驱动（`local`、`s3`、`minio`、`alioss`、`hwobs`、`txcos`）的可运行示例。
 

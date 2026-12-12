@@ -2,6 +2,8 @@
 
 本文档系统介绍 `github.com/goairix/fs/v2` 的项目定位、多模块架构、接口与能力模型、跨驱动统一语义、核心特性实现、各存储驱动细节以及测试与扩展指南。
 
+> 如果你希望从业务需求出发快速了解各能力的使用场景、选型对比与完整代码示例，请先阅读 **[能力全景与应用场景实战指南 (docs/GUIDE.md)](GUIDE.md)**。
+
 ---
 
 ## 目录
@@ -45,10 +47,15 @@ flowchart TB
     App["业务应用"]
 
     subgraph Root["根模块: github.com/goairix/fs/v2 (零第三方依赖)"]
-        Core["核心抽象与工具<br/>FS / 可选能力接口 / Options / PathScope / Errors<br/>Upload / OpenWriter / IterList / Walk / ToIOFS / MIME"]
+        Core["核心抽象与工具<br/>FS / 8 个可选能力接口 / 委托协议 / Options / PathScope / Errors<br/>Sub / Upload / Download / CopyBetween / OpenWriter / IterList / ToIOFS / MIME"]
+        Crypto["cryptofs<br/>分块 AES-256-GCM 透明加密"]
         Local["driver/local<br/>os.Root 沙箱 + MultipartStorage 接口"]
         Mem["memfs<br/>纯内存参考实现"]
         Test["fstest<br/>跨驱动契约测试套件"]
+    end
+
+    subgraph Obs["独立可观测性子模块"]
+        OTel["observability/otel/v2<br/>OpenTelemetry Tracing & Metrics"]
     end
 
     subgraph Cloud["独立云驱动子模块 (按需引入)"]
@@ -60,9 +67,13 @@ flowchart TB
     end
 
     App --> Core
+    App -.-> Crypto
+    App -.-> OTel
     App -.-> Local
     App -.-> Mem
     App -.-> Cloud
+    Crypto --> Core
+    OTel --> Core
     Local --> Core
     Mem --> Core
     S3 --> Core
@@ -70,6 +81,8 @@ flowchart TB
     OSS --> Core
     OBS --> Core
     COS --> Core
+    Test -.契约验证.-> Crypto
+    Test -.契约验证.-> OTel
     Test -.契约验证.-> Local
     Test -.契约验证.-> Mem
     Test -.契约验证.-> Cloud
@@ -79,15 +92,19 @@ flowchart TB
 
 ```text
 .
-├── fs.go                 # 核心接口 FS、6 个可选能力接口、fs.As* 探测、InferContentType、SliceRange
-├── types.go              # ObjectInfo、ListResult、ByteRange、Metadata、MultipartPart/Upload、AccessMode
+├── fs.go                 # 核心接口 FS、8 个可选能力接口、XxxProvider 委托与 fs.As* 探测
+├── types.go              # ObjectInfo、ListResult、ByteRange、Metadata、Tags、StorageClass、PostPolicy
 ├── errors.go             # 10 个标准哨兵错误与 PathError
 ├── option.go             # 操作级强类型 Option 体系与默认值/上限常量
 ├── path.go               # CleanPath 与 PathScope（SubPath 双向映射）
+├── sub.go                # 多租户子作用域视图 fs.Sub
+├── progress.go           # 统一串行单调进度跟踪器 fs.WithProgress
 ├── upload.go             # 通用流式并发分片上传器 fs.Upload
+├── download.go           # 并发分片下载与断点续传 fs.Download / fs.DownloadToFile
+├── copy_between.go       # 跨驱动流式迁移 fs.CopyBetween
 ├── writer.go             # 流式写入适配器 fs.OpenWriter
 ├── walk.go               # 惰性迭代器 fs.IterList 与递归遍历 fs.Walk
-├── iofs.go               # 标准库 io/fs 适配器 fs.ToIOFS
+├── iofs.go               # 标准库 io/fs 适配器 fs.ToIOFS（实现 io.Seeker 支持 HTTP 206）
 ├── mime.go               # 扩展名映射与 DetectMIME
 ├── driver/
 │   ├── local/            # 本地文件系统驱动（归属根模块，纯标准库）
@@ -357,16 +374,16 @@ type Config struct {
 
 ### 6.2 内存文件系统（`github.com/goairix/fs/v2/memfs`）
 
-纯内存、并发安全的参考实现，支持 `FS`、`MultipartUploader`、`URLResolver`、`URLSigner`、`MetadataUpdater`、`BatchDeleter`，可直接替代 mock 用于业务单元测试。
+纯内存、并发安全的参考实现，支持 `FS`、`MultipartUploader`、`URLResolver`、`URLSigner`、`PostPolicySigner`、`MetadataUpdater`、`Tagger`、`BatchDeleter` 与 `WithStorageClass`，可直接替代 mock 用于业务单元测试。
 
-> `memfs` 的 `URL` / `SignGetURL` / `SignPutURL` 仅生成格式正确、可被 `ParsePath` 反解的**模拟地址**（签名参数为占位值），用于测试 URL 相关业务逻辑，不能通过 HTTP 真实访问。
+> `memfs` 的 `URL` / `SignGetURL` / `SignPutURL` / `SignPostPolicy` 仅生成格式正确、可被 `ParsePath` 反解或用于契约校验的**模拟地址/表单字段**（签名参数为占位值），不能通过 HTTP 真实访问。
 
 ### 6.3 AWS S3 与 S3 兼容存储（`github.com/goairix/fs/driver/s3/v2`）
 
 - **底层 SDK**：`aws-sdk-go-v2/service/s3 v1.118.1`
 - **兼容性增强**：
   - 配置自定义 `Endpoint` 时，默认将请求/响应校验和策略设为 `WhenRequired`，以兼容 MinIO、COS、OSS、R2、Ceph 等 S3 兼容服务端；
-  - 配置自定义 `Endpoint` 时，`DeleteObjects` 自动通过 `Finalize` 中间件计算并注入 `Content-MD5`（替代 SDK v1.73+ 默认仅发 `x-amz-checksum-crc32` 的行为），彻底解决 S3 兼容服务端的 `400 MissingContentMD5` 问题；
+  - 配置自定义 `Endpoint` 时，`DeleteObjects` 与 `PutObjectTagging` 自动通过 `Finalize` 中间件计算并注入 `Content-MD5`（替代 SDK v1.73+ 默认仅发 `x-amz-checksum-crc32` 的行为），彻底解决 S3 兼容服务端的 `400 MissingContentMD5` 问题；
   - 非 seekable 流带已知长度直传采用 `UNSIGNED-PAYLOAD`；
   - 缓存 `*s3.PresignClient` 减少重复分配；
   - 对自定义 Endpoint 的 `ListMultiparts` 内置空前缀回退与客户端精确过滤。
@@ -445,13 +462,14 @@ type Config struct {
 4. `DirectoriesAndPagination`：`Mkdir`、分页 `List`（`Limit` + `Cursor`）、`IterList`、`Walk`、`CopyDir`/`MoveDir`（含自包含防环）、`DeleteDir`
 5. `ToIOFS`：运行 Go 标准库 `testing/fstest.TestFS` 完整验证
 6. `Multipart`：并发 `UploadPart`、`ListMultiparts`、`ListParts`、`CompleteMultipart`、`AbortMultipart`、`fs.Upload`
-7. `Capabilities`：按实现自动验证 `URLResolver`、`URLSigner`、`MetadataUpdater`（含系统头保留与非 ASCII 校验）、`BatchDeleter`
+7. `Capabilities`：按实现自动验证 `URLResolver`、`URLSigner`、`PostPolicySigner`、`MetadataUpdater`（含系统头保留与非 ASCII 校验）、`Tagger`、`BatchDeleter`
 8. `SubPathIsolation`：验证 `SubPath` 对 `Stat`/`List`/`URL`/`ParsePath`/`ListMultiparts` 的全链路透明隔离
 
 可选配置：
 - `fstest.WithMinPartSize(n)`：调整分片测试大小（本地/内存单测可设为 `1`，云存储默认 `fs.MinPartSize = 5 MiB`）
 - `fstest.WithSubPathCheck(fn)`：启用 `SubPathIsolation` 验证
 - `fstest.WithExactMultipartPrefix()`：对不支持目录前缀 `ListMultipartUploads` 的后端（如分布式/早期 MinIO）使用精确对象路径验证
+- `fstest.WithLivePostPolicyUpload()`：在真实云/MinIO 集成测试中执行真实 `multipart/form-data` HTTP POST 上传与超限 4xx 拦截校验
 
 ### 7.2 真实环境集成测试环境变量
 
