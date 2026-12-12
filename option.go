@@ -80,6 +80,13 @@ type UploadOptions struct {
 	Progress    ProgressFunc
 }
 
+// CopyBetweenOptions 跨驱动流式迁移解析后的选项。
+type CopyBetweenOptions struct {
+	UploadOptions
+	Overwrite        bool
+	PreserveMetadata bool
+}
+
 // 操作级 Option 接口。
 type (
 	PutOption           interface{ applyPut(*PutOptions) }
@@ -91,6 +98,7 @@ type (
 	MultipartListOption interface{ applyMultipartList(*MultipartListOptions) }
 	MetadataOption      interface{ applyMetadata(*MetadataOptions) }
 	UploadOption        interface{ applyUpload(*UploadOptions) }
+	CopyBetweenOption   interface{ applyCopyBetween(*CopyBetweenOptions) }
 )
 
 // ContentTypeOption 设置对象的 Content-Type。
@@ -238,15 +246,19 @@ func WithPrefix(prefix string) PrefixOption { return PrefixOption(prefix) }
 // PartSizeOption 指定通用上传器的分片大小。
 type PartSizeOption int64
 
-func (o PartSizeOption) applyUpload(opts *UploadOptions) { opts.PartSize = int64(o) }
+func (o PartSizeOption) applyUpload(opts *UploadOptions)           { opts.PartSize = int64(o) }
+func (o PartSizeOption) applyCopyBetween(opts *CopyBetweenOptions) { opts.PartSize = int64(o) }
 
-// WithPartSize 指定分片大小（默认 8 MiB，不小于 5 MiB）。
+// WithPartSize 指定分片大小（上传默认 8 MiB 且不小于 5 MiB；下载默认 8 MiB 且允许小于 5 MiB）。
 func WithPartSize(n int64) PartSizeOption { return PartSizeOption(n) }
 
 // UploadConcurrencyOption 指定通用上传器的并发上传数。
 type UploadConcurrencyOption int
 
 func (o UploadConcurrencyOption) applyUpload(opts *UploadOptions) { opts.Concurrency = int(o) }
+func (o UploadConcurrencyOption) applyCopyBetween(opts *CopyBetweenOptions) {
+	opts.Concurrency = int(o)
+}
 
 // WithUploadConcurrency 指定并发分片上传数（默认 4）。
 func WithUploadConcurrency(n int) UploadConcurrencyOption { return UploadConcurrencyOption(n) }
@@ -254,10 +266,31 @@ func WithUploadConcurrency(n int) UploadConcurrencyOption { return UploadConcurr
 // ProgressOption 指定流式传输进度回调。
 type ProgressOption struct{ fn ProgressFunc }
 
-func (o ProgressOption) applyUpload(opts *UploadOptions) { opts.Progress = o.fn }
+func (o ProgressOption) applyUpload(opts *UploadOptions)           { opts.Progress = o.fn }
+func (o ProgressOption) applyCopyBetween(opts *CopyBetweenOptions) { opts.Progress = o.fn }
 
 // WithProgress 为流式传输注册进度回调。
 func WithProgress(fn ProgressFunc) ProgressOption { return ProgressOption{fn: fn} }
+
+// OverwriteOption 指定目标已存在时是否允许覆盖。
+type OverwriteOption bool
+
+func (o OverwriteOption) applyCopyBetween(opts *CopyBetweenOptions) { opts.Overwrite = bool(o) }
+
+// WithOverwrite 指定跨驱动复制时目标已存在是否覆盖（默认 true；false 时返回 ErrAlreadyExists，非原子检查）。
+func WithOverwrite(overwrite bool) OverwriteOption { return OverwriteOption(overwrite) }
+
+// PreserveMetadataOption 指定是否透传源对象的 ContentType 与 Metadata。
+type PreserveMetadataOption bool
+
+func (o PreserveMetadataOption) applyCopyBetween(opts *CopyBetweenOptions) {
+	opts.PreserveMetadata = bool(o)
+}
+
+// WithPreserveMetadata 指定跨驱动复制时是否透传 ObjectInfo 中的 ContentType 与 Metadata（默认 true）。
+func WithPreserveMetadata(preserve bool) PreserveMetadataOption {
+	return PreserveMetadataOption(preserve)
+}
 
 // ApplyPutOptions 解析 PutOption 列表。
 func ApplyPutOptions(opts ...PutOption) PutOptions {
@@ -370,6 +403,31 @@ func ApplyUploadOptions(opts ...UploadOption) UploadOptions {
 	for _, opt := range opts {
 		if opt != nil {
 			opt.applyUpload(&res)
+		}
+	}
+	if res.PartSize < MinPartSize {
+		res.PartSize = MinPartSize
+	}
+	if res.Concurrency <= 0 {
+		res.Concurrency = DefaultConcurrency
+	}
+	return res
+}
+
+// ApplyCopyBetweenOptions 解析 CopyBetweenOption 列表。
+func ApplyCopyBetweenOptions(opts ...CopyBetweenOption) CopyBetweenOptions {
+	res := CopyBetweenOptions{
+		UploadOptions: UploadOptions{
+			PutOptions:  PutOptions{ContentLength: -1},
+			PartSize:    DefaultPartSize,
+			Concurrency: DefaultConcurrency,
+		},
+		Overwrite:        true,
+		PreserveMetadata: true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt.applyCopyBetween(&res)
 		}
 	}
 	if res.PartSize < MinPartSize {
