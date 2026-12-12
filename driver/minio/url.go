@@ -177,6 +177,14 @@ func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPo
 	if logical == "" {
 		return nil, fs.WrapPathError("sign_post_policy", p, fs.ErrInvalidPath)
 	}
+	var cdnBase string
+	if o.CDNDomain != "" {
+		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
+		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("minio: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
+		}
+		cdnBase = strings.TrimRight(o.CDNDomain, "/")
+	}
 
 	expiresAt := time.Now().UTC().Add(o.Expires)
 	policy := minio.NewPostPolicy()
@@ -224,12 +232,8 @@ func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPo
 	}
 
 	targetURL := u.String()
-	if o.CDNDomain != "" {
-		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
-		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
-			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("minio: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
-		}
-		targetURL = strings.TrimRight(o.CDNDomain, "/")
+	if cdnBase != "" {
+		targetURL = cdnBase
 	}
 
 	fields := make(map[string]string, len(formData))

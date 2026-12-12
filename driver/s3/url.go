@@ -205,6 +205,14 @@ func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPo
 	if logical == "" {
 		return nil, fs.WrapPathError("sign_post_policy", p, fs.ErrInvalidPath)
 	}
+	var cdnBase string
+	if o.CDNDomain != "" {
+		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
+		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
+			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("s3: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
+		}
+		cdnBase = strings.TrimRight(o.CDNDomain, "/")
+	}
 
 	var conditions []any
 	if o.HasContentLength {
@@ -241,12 +249,8 @@ func (d *Driver) SignPostPolicy(ctx context.Context, p string, opts ...fs.PostPo
 	}
 
 	targetURL := res.URL
-	if o.CDNDomain != "" {
-		cdn, perr := url.Parse(strings.TrimRight(o.CDNDomain, "/"))
-		if perr != nil || cdn.Scheme == "" || cdn.Host == "" {
-			return nil, fs.WrapPathError("sign_post_policy", p, fmt.Errorf("s3: invalid CDN domain %q: %w", o.CDNDomain, fs.ErrInvalidArgument))
-		}
-		targetURL = strings.TrimRight(o.CDNDomain, "/")
+	if cdnBase != "" {
+		targetURL = cdnBase
 	}
 
 	fields := make(map[string]string, len(res.Values)+len(meta)+1)

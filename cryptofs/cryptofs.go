@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"sync"
 
 	"github.com/goairix/fs/v2"
@@ -360,8 +361,11 @@ func newEncryptingReader(r io.Reader, aead cipher.AEAD, hdr header) *encryptingR
 func (e *encryptingReader) release() {
 	releaseBuf(e.plainPtr)
 	e.plainPtr = nil
+	e.plainBuf = nil
 	releaseBuf(e.cipherPtr)
 	e.cipherPtr = nil
+	e.cipherBuf = nil
+	e.out = nil
 }
 
 func (e *encryptingReader) Read(p []byte) (int, error) {
@@ -468,11 +472,17 @@ func newDecryptingReadCloser(rc io.ReadCloser, aead cipher.AEAD, hdr header) *de
 func (d *decryptingReadCloser) release() {
 	releaseBuf(d.cipherPtr)
 	d.cipherPtr = nil
+	d.cipherBuf = nil
 	releaseBuf(d.plainPtr)
 	d.plainPtr = nil
+	d.plainBuf = nil
+	d.out = nil
 }
 
 func (d *decryptingReadCloser) Read(p []byte) (int, error) {
+	if d.closed {
+		return 0, iofs.ErrClosed
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -608,11 +618,17 @@ func newRangeDecryptingReadCloser(
 func (r *rangeDecryptingReadCloser) release() {
 	releaseBuf(r.cipherPtr)
 	r.cipherPtr = nil
+	r.cipherBuf = nil
 	releaseBuf(r.plainPtr)
 	r.plainPtr = nil
+	r.plainBuf = nil
+	r.out = nil
 }
 
 func (r *rangeDecryptingReadCloser) Read(p []byte) (int, error) {
+	if r.closed {
+		return 0, iofs.ErrClosed
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}

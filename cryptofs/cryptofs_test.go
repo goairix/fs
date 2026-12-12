@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	iofs "io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -458,5 +459,18 @@ func TestCryptoFSLargeMultipartPut(t *testing.T) {
 	_ = rc.Close()
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("6MiB roundtrip mismatch: err=%v len=%d", err, len(got))
+	}
+
+	// 验证关闭后再读返回 io/fs.ErrClosed（防止归还池后误用缓冲区）
+	rc2, err := cfs.Get(ctx, "large/blob.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = rc2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err = rc2.Read(one[:]); !errors.Is(err, iofs.ErrClosed) {
+		t.Fatalf("Read after Close err = %v, want iofs.ErrClosed", err)
 	}
 }
