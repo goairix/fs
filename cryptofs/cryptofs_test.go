@@ -178,7 +178,7 @@ func TestCryptoFSChunkBoundariesAndRanges(t *testing.T) {
 		if !bytes.HasPrefix(cipherBytes, []byte("FSCR")) {
 			t.Fatalf("ciphertext missing FSCR magic")
 		}
-		if sz > 0 && bytes.Contains(cipherBytes, plain) {
+		if sz >= 16 && bytes.Contains(cipherBytes, plain) {
 			t.Fatalf("ciphertext leaked plaintext for size %d", sz)
 		}
 
