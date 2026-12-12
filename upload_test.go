@@ -192,3 +192,85 @@ func TestUploadKnownSmallContentLengthStreamsDirectly(t *testing.T) {
 		t.Fatalf("got ContentLength = %d, want %d", spy.gotLength, len("known-small-stream"))
 	}
 }
+
+func TestUploadProgressPartGranularity(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 已知长度小文件快路径：不包装 reader，成功上报终态 (n, n)
+	t.Run("known_small_preserves_reader", func(t *testing.T) {
+		spy := &directStreamFS{FS: memfs.New()}
+		payload := []byte("known-small-progress")
+		src := bytes.NewReader(payload)
+		var events [][2]int64
+		err := fs.Upload(ctx, spy, "small.bin", src,
+			fs.WithContentLength(int64(len(payload))),
+			fs.WithProgress(func(transferred, total int64) {
+				events = append(events, [2]int64{transferred, total})
+			}),
+		)
+		if err != nil {
+			t.Fatalf("Upload failed: %v", err)
+		}
+		if spy.gotReader != src {
+			t.Fatal("Upload with WithProgress wrapped *bytes.Reader; must pass original reader directly")
+		}
+		if len(events) != 1 || events[0][0] != int64(len(payload)) || events[0][1] != int64(len(payload)) {
+			t.Fatalf("events = %v, want [[%d %d]]", events, len(payload), len(payload))
+		}
+	})
+
+	// 2. 未知长度多片并发上传：按分片粒度单调递增，末次回调达到总字节数
+	t.Run("unknown_len_multipart", func(t *testing.T) {
+		m := memfs.New(memfs.WithMinPartSize(fs.MinPartSize))
+		defer func() { _ = m.Close() }()
+		totalBytes := int64(fs.MinPartSize*2 + fs.MinPartSize/2)
+		data := bytes.Repeat([]byte("p"), int(totalBytes))
+		var events [][2]int64
+		err := fs.Upload(ctx, m, "multi.bin", nonSeekReader{r: bytes.NewReader(data)},
+			fs.WithPartSize(fs.MinPartSize),
+			fs.WithUploadConcurrency(3),
+			fs.WithProgress(func(transferred, total int64) {
+				events = append(events, [2]int64{transferred, total})
+			}),
+		)
+		if err != nil {
+			t.Fatalf("Upload multipart failed: %v", err)
+		}
+		if len(events) < 3 {
+			t.Fatalf("expected >= 3 part progress events, got %v", events)
+		}
+		for i := 1; i < len(events); i++ {
+			if events[i][0] < events[i-1][0] {
+				t.Fatalf("progress regressed: %v", events)
+			}
+		}
+		last := events[len(events)-1]
+		if last[0] != totalBytes || last[1] != totalBytes {
+			t.Fatalf("final progress = (%d, %d), want (%d, %d)", last[0], last[1], totalBytes, totalBytes)
+		}
+	})
+
+	// 3. 上传失败时不发送终态 (total, total)
+	t.Run("failure_no_final_callback", func(t *testing.T) {
+		spy := newSpyFS(memfs.New(memfs.WithMinPartSize(fs.MinPartSize)))
+		spy.failPartNum = 2
+		totalBytes := int64(fs.MinPartSize*2 + 1024)
+		data := bytes.Repeat([]byte("e"), int(totalBytes))
+		var sawFinal bool
+		err := fs.Upload(ctx, spy, "fail.bin", nonSeekReader{r: bytes.NewReader(data)},
+			fs.WithPartSize(fs.MinPartSize),
+			fs.WithContentLength(totalBytes),
+			fs.WithProgress(func(transferred, total int64) {
+				if transferred == totalBytes && total == totalBytes {
+					sawFinal = true
+				}
+			}),
+		)
+		if err == nil {
+			t.Fatal("expected failure")
+		}
+		if sawFinal {
+			t.Fatal("failed upload must not emit final (total, total) progress callback")
+		}
+	})
+}

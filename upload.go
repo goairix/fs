@@ -41,6 +41,7 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 	}
 	o := ApplyUploadOptions(opts...)
 	partSize := ComputePartSize(o.PartSize, o.ContentLength)
+	tracker := newProgressTracker(o.Progress, o.ContentLength, 0)
 
 	putOptsFrom := func(length int64) []PutOption {
 		var po []PutOption
@@ -67,7 +68,12 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 
 	// 快速路径：调用方已提供精确长度且不超过单分片，直接零缓冲流式透传 Put
 	if o.ContentLength >= 0 && o.ContentLength <= partSize {
-		return fsys.Put(ctx, p, r, putOptsFrom(o.ContentLength)...)
+		if err := fsys.Put(ctx, p, r, putOptsFrom(o.ContentLength)...); err != nil {
+			return err
+		}
+		tracker.add(o.ContentLength)
+		tracker.finish()
+		return nil
 	}
 
 	// 读取最多 partSize 字节（绝不读 partSize+1，避免 bytes.Buffer 为多出的 1 字节从 8 MiB 倍增到 16 MiB）
@@ -91,7 +97,13 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 
 	// 未读满一整片：已到 EOF，带精确 Content-Length 单次 Put 即可完成
 	if int64(len(firstBytes)) < partSize {
-		return fsys.Put(ctx, p, bytes.NewReader(firstBytes), putOptsFrom(int64(len(firstBytes)))...)
+		n := int64(len(firstBytes))
+		if err := fsys.Put(ctx, p, bytes.NewReader(firstBytes), putOptsFrom(n)...); err != nil {
+			return err
+		}
+		tracker.add(n)
+		tracker.finish()
+		return nil
 	}
 
 	// 恰好读满 partSize：单独探测 1 字节判断是否还有后续数据
@@ -101,7 +113,13 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 		return perr
 	}
 	if pn == 0 {
-		return fsys.Put(ctx, p, bytes.NewReader(firstBytes), putOptsFrom(int64(len(firstBytes)))...)
+		n := int64(len(firstBytes))
+		if err := fsys.Put(ctx, p, bytes.NewReader(firstBytes), putOptsFrom(n)...); err != nil {
+			return err
+		}
+		tracker.add(n)
+		tracker.finish()
+		return nil
 	}
 
 	part1Data := firstBytes
@@ -109,7 +127,14 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 	uploader, ok := AsMultipartUploader(fsys)
 	if !ok {
 		combined := io.MultiReader(bytes.NewReader(firstBytes), bytes.NewReader(peek[:]), r)
-		return fsys.Put(ctx, p, combined, putOptsFrom(o.ContentLength)...)
+		if err := fsys.Put(ctx, p, combined, putOptsFrom(o.ContentLength)...); err != nil {
+			return err
+		}
+		if o.ContentLength >= 0 {
+			tracker.add(o.ContentLength)
+		}
+		tracker.finish()
+		return nil
 	}
 
 	var initOpts []MultipartInitOption
@@ -189,6 +214,7 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 				mu.Lock()
 				parts = append(parts, part)
 				mu.Unlock()
+				tracker.add(int64(job.size))
 			}
 		}()
 	}
@@ -257,5 +283,6 @@ func Upload(ctx context.Context, fsys FS, p string, r io.Reader, opts ...UploadO
 		abort()
 		return err
 	}
+	tracker.finish()
 	return nil
 }

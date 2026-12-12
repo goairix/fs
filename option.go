@@ -77,6 +77,7 @@ type UploadOptions struct {
 	PutOptions
 	PartSize    int64
 	Concurrency int
+	Progress    ProgressFunc
 }
 
 // 操作级 Option 接口。
@@ -249,6 +250,14 @@ func (o UploadConcurrencyOption) applyUpload(opts *UploadOptions) { opts.Concurr
 
 // WithUploadConcurrency 指定并发分片上传数（默认 4）。
 func WithUploadConcurrency(n int) UploadConcurrencyOption { return UploadConcurrencyOption(n) }
+
+// ProgressOption 指定流式传输进度回调。
+type ProgressOption struct{ fn ProgressFunc }
+
+func (o ProgressOption) applyUpload(opts *UploadOptions) { opts.Progress = o.fn }
+
+// WithProgress 为流式传输注册进度回调。
+func WithProgress(fn ProgressFunc) ProgressOption { return ProgressOption{fn: fn} }
 
 // ApplyPutOptions 解析 PutOption 列表。
 func ApplyPutOptions(opts ...PutOption) PutOptions {
